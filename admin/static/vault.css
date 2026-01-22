@@ -760,6 +760,15 @@
     margin-top: 0.25rem;
 }
 
+.form-group .form-hint {
+    color: var(--vault-info);
+    margin-top: 0.5rem;
+}
+
+.form-group .form-hint i {
+    margin-right: 0.25rem;
+}
+
 .checkbox-group {
     display: flex;
     align-items: center;
