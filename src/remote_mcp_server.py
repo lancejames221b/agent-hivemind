@@ -51,6 +51,15 @@ try:
 except ImportError:
     ADMIN_BOOTSTRAP_AVAILABLE = False
 
+# OAuth System imports
+try:
+    from oauth_validator import OAuthValidator, get_oauth_validator
+    from oauth_server import SimpleOAuthServer, get_oauth_server
+    OAUTH_AVAILABLE = True
+except ImportError as e:
+    OAUTH_AVAILABLE = False
+    logger.warning(f"OAuth system not available: {e}")
+
 # Setup logging
 logging.basicConfig(
     level=logging.INFO,
@@ -65,13 +74,15 @@ class RemoteMemoryMCPServer:
         # Load configuration
         if config_path is None:
             config_path = str(Path(__file__).parent.parent / "config" / "config.json")
-        
+
+        self.config_path = config_path  # Store for reloading
+
         with open(config_path) as f:
             self.config = json.load(f)
-        
+
         # Initialize memory storage and auth
         self.storage = MemoryStorage(self.config)
-        self.auth = AuthManager(self.config)
+        self.auth = AuthManager(self.config, config_path=config_path)
         
         # Initialize MCP server registry (in-memory for now)
         self.server_registry = {
@@ -184,6 +195,12 @@ class RemoteMemoryMCPServer:
 
         # Initialize admin bootstrap system for secure credential management
         self._init_admin_bootstrap()
+
+        # Initialize OAuth 2.1 system for SSE authentication
+        self._init_oauth_system()
+
+        # Add OAuth middleware for SSE endpoint protection (must be after OAuth init)
+        self._add_oauth_middleware()
 
         # Track server start time for uptime calculation
         # _start_time already set as datetime above
@@ -4190,13 +4207,16 @@ function load(id) {
                 username = data.get('username')
                 password = data.get('password')
 
-                # Try bootstrap authentication first (new secure system)
+                # Try bootstrap authentication first (preferred)
                 auth_success = False
                 if self.admin_bootstrap and self.admin_system_initialized:
-                    auth_success = self.admin_bootstrap.verify_admin_password(password)
+                    try:
+                        auth_success = self.admin_bootstrap.verify_admin_password(password)
+                    except Exception as e:
+                        logger.warning(f"Bootstrap auth failed: {e}")
 
-                # Fall back to legacy auth if bootstrap not available
-                if not auth_success and not (self.admin_bootstrap and self.admin_system_initialized):
+                # Always try legacy auth as fallback (credentials should be synced)
+                if not auth_success:
                     auth_success = self.auth.validate_admin_login(username, password)
 
                 if auth_success:
@@ -4218,13 +4238,16 @@ function load(id) {
                 username = data.get('username')
                 password = data.get('password')
 
-                # Try bootstrap authentication first (new secure system)
+                # Try bootstrap authentication first (preferred)
                 auth_success = False
                 if self.admin_bootstrap and self.admin_system_initialized:
-                    auth_success = self.admin_bootstrap.verify_admin_password(password)
+                    try:
+                        auth_success = self.admin_bootstrap.verify_admin_password(password)
+                    except Exception as e:
+                        logger.warning(f"Bootstrap auth failed: {e}")
 
-                # Fall back to legacy auth if bootstrap not available
-                if not auth_success and not (self.admin_bootstrap and self.admin_system_initialized):
+                # Always try legacy auth as fallback (credentials should be synced)
+                if not auth_success:
                     auth_success = self.auth.validate_admin_login(username, password)
 
                 if auth_success:
@@ -4300,6 +4323,80 @@ function load(id) {
 
             except Exception as e:
                 logger.error(f"Setup initialization failed: {e}")
+                return JSONResponse({"error": str(e)}, status_code=500)
+
+        # Password reset endpoint
+        @self.mcp.custom_route("/admin/api/reset-password", methods=["POST"])
+        async def admin_reset_password(request):
+            """Reset admin password (requires current password or first-run)"""
+            try:
+                data = await request.json()
+                current_password = data.get("current_password")
+                new_password = data.get("new_password")
+
+                # Validate new password
+                if not new_password or len(new_password) < 8:
+                    return JSONResponse(
+                        {"error": "New password must be at least 8 characters"},
+                        status_code=400
+                    )
+
+                # Check if first-run (no existing credentials)
+                is_first_run = not self.admin_system_initialized
+
+                if not is_first_run:
+                    # Verify current password
+                    if not current_password:
+                        return JSONResponse(
+                            {"error": "Current password required"},
+                            status_code=400
+                        )
+
+                    # Try bootstrap authentication first
+                    auth_success = False
+                    if self.admin_bootstrap and self.admin_system_initialized:
+                        try:
+                            auth_success = self.admin_bootstrap.verify_admin_password(current_password)
+                        except Exception as e:
+                            logger.warning(f"Bootstrap auth check failed: {e}")
+
+                    # Fallback to legacy auth
+                    if not auth_success:
+                        auth_success = self.auth.validate_admin_login("admin", current_password)
+
+                    if not auth_success:
+                        return JSONResponse(
+                            {"error": "Current password incorrect"},
+                            status_code=401
+                        )
+
+                # Reset password (syncs to both systems)
+                if self.admin_bootstrap:
+                    config_path = Path(__file__).parent.parent / "config" / "config.json"
+                    result = self.admin_bootstrap.reset_admin_password(
+                        new_password=new_password,
+                        reset_by="admin",
+                        config_path=str(config_path),
+                        sync_to_config=True
+                    )
+
+                    # Reload auth manager with new hash
+                    if hasattr(self.auth, 'reload_admin_hash'):
+                        self.auth.reload_admin_hash(config_path=str(config_path))
+
+                    return JSONResponse({
+                        "status": "success",
+                        "message": "Password reset successfully",
+                        "config_synced": result.get("config_synced", False)
+                    })
+                else:
+                    return JSONResponse(
+                        {"error": "Admin bootstrap system not available"},
+                        status_code=500
+                    )
+
+            except Exception as e:
+                logger.error(f"Password reset failed: {e}")
                 return JSONResponse({"error": str(e)}, status_code=500)
 
         @self.mcp.custom_route("/admin/setup", methods=["GET"])
@@ -7666,6 +7763,422 @@ function load(id) {
         # No valid verification method available
         logger.warning("No valid vault password verification method available")
         return False
+
+    def _init_oauth_system(self):
+        """Initialize OAuth 2.1 system for SSE authentication"""
+        self.oauth_enabled = False
+        self.oauth_validator = None
+        self.oauth_server = None
+
+        # Always add admin routes so OAuth can be configured via admin UI
+        self._add_oauth_admin_routes()
+
+        if not OAUTH_AVAILABLE:
+            logger.info("OAuth system not available - using standard auth")
+            return
+
+        oauth_config = self.config.get('security', {}).get('oauth', {})
+        if not oauth_config.get('enabled', False):
+            logger.info("OAuth system disabled by configuration")
+            return
+
+        try:
+            # Initialize OAuth validator (for token verification)
+            self.oauth_validator = get_oauth_validator(self.config)
+
+            # Initialize OAuth server (for built-in token issuance)
+            if not oauth_config.get('external_provider', {}).get('enabled', False):
+                self.oauth_server = get_oauth_server(self.config)
+
+            self.oauth_enabled = True
+            logger.info("🔐 OAuth 2.1 system initialized")
+
+            # Add OAuth endpoints
+            self._add_oauth_routes()
+
+        except Exception as e:
+            logger.error(f"Failed to initialize OAuth system: {e}")
+
+    def _add_oauth_admin_routes(self):
+        """Add OAuth admin API endpoints - always available for configuration"""
+        from starlette.responses import JSONResponse
+        import secrets as sec
+
+        @self.mcp.custom_route("/admin/api/oauth/config", methods=["GET", "POST"])
+        async def oauth_admin_config(request):
+            """Admin API for OAuth configuration"""
+            if not await self._check_admin_auth(request):
+                return JSONResponse({"error": "Unauthorized"}, status_code=401)
+
+            try:
+                if request.method == "GET":
+                    # Return current OAuth config (mask secrets)
+                    oauth_config = self.config.get("security", {}).get("oauth", {})
+                    clients = oauth_config.get("clients", {}).get("registered_clients", [])
+
+                    return JSONResponse({
+                        "enabled": oauth_config.get("enabled", False),
+                        "issuer": oauth_config.get("issuer", ""),
+                        "scopes_supported": oauth_config.get("scopes_supported", []),
+                        "access_token_lifetime": oauth_config.get("access_token_lifetime", 3600),
+                        "refresh_token_lifetime": oauth_config.get("refresh_token_lifetime", 2592000),
+                        "external_provider": {
+                            "enabled": oauth_config.get("external_provider", {}).get("enabled", False),
+                            "issuer": oauth_config.get("external_provider", {}).get("issuer", ""),
+                            "jwks_uri": oauth_config.get("external_provider", {}).get("jwks_uri", ""),
+                            "audience": oauth_config.get("external_provider", {}).get("audience", "")
+                        },
+                        "clients": [
+                            {
+                                "client_id": c.get("client_id"),
+                                "scopes": c.get("allowed_scopes", c.get("scopes", [])),
+                                "grant_types": c.get("grant_types", ["authorization_code", "refresh_token"])
+                            }
+                            for c in clients
+                        ]
+                    })
+
+                elif request.method == "POST":
+                    # Update OAuth configuration
+                    data = await request.json()
+
+                    # Ensure security.oauth exists
+                    if "security" not in self.config:
+                        self.config["security"] = {}
+                    if "oauth" not in self.config["security"]:
+                        self.config["security"]["oauth"] = {}
+
+                    oauth_cfg = self.config["security"]["oauth"]
+
+                    # Update basic settings
+                    oauth_cfg["enabled"] = data.get("enabled", False)
+                    if data.get("issuer"):
+                        oauth_cfg["issuer"] = data["issuer"]
+                    if data.get("access_token_lifetime"):
+                        oauth_cfg["access_token_lifetime"] = data["access_token_lifetime"]
+                    if data.get("scopes_supported"):
+                        oauth_cfg["scopes_supported"] = data["scopes_supported"]
+
+                    # Update external provider settings
+                    if "external_provider" in data:
+                        if "external_provider" not in oauth_cfg:
+                            oauth_cfg["external_provider"] = {}
+                        ext = data["external_provider"]
+                        oauth_cfg["external_provider"]["enabled"] = ext.get("enabled", False)
+                        if ext.get("issuer"):
+                            oauth_cfg["external_provider"]["issuer"] = ext["issuer"]
+                        if ext.get("jwks_uri"):
+                            oauth_cfg["external_provider"]["jwks_uri"] = ext["jwks_uri"]
+                        if ext.get("audience"):
+                            oauth_cfg["external_provider"]["audience"] = ext["audience"]
+
+                    # Save configuration
+                    await self._save_config()
+
+                    return JSONResponse({
+                        "status": "success",
+                        "message": "OAuth configuration updated. Restart server for changes to take effect."
+                    })
+
+            except Exception as e:
+                logger.error(f"OAuth config error: {e}")
+                return JSONResponse({"error": str(e)}, status_code=500)
+
+        @self.mcp.custom_route("/admin/api/oauth/clients", methods=["GET", "POST"])
+        async def oauth_admin_clients(request):
+            """Admin API for OAuth client management"""
+            if not await self._check_admin_auth(request):
+                return JSONResponse({"error": "Unauthorized"}, status_code=401)
+
+            try:
+                oauth_config = self.config.get("security", {}).get("oauth", {})
+
+                if request.method == "GET":
+                    clients = oauth_config.get("clients", {}).get("registered_clients", [])
+                    return JSONResponse({
+                        "clients": [
+                            {
+                                "client_id": c.get("client_id"),
+                                "scopes": c.get("allowed_scopes", c.get("scopes", [])),
+                                "grant_types": c.get("grant_types", ["authorization_code", "refresh_token"]),
+                                "redirect_uris": c.get("redirect_uris", [])
+                            }
+                            for c in clients
+                        ]
+                    })
+
+                elif request.method == "POST":
+                    # Add new client
+                    data = await request.json()
+                    client_id = data.get("client_id")
+                    if not client_id:
+                        return JSONResponse({"error": "client_id is required"}, status_code=400)
+
+                    # Generate secret if not provided
+                    client_secret = data.get("client_secret") or sec.token_urlsafe(32)
+
+                    # Ensure oauth.clients exists
+                    if "security" not in self.config:
+                        self.config["security"] = {}
+                    if "oauth" not in self.config["security"]:
+                        self.config["security"]["oauth"] = {}
+                    if "clients" not in self.config["security"]["oauth"]:
+                        self.config["security"]["oauth"]["clients"] = {"registered_clients": []}
+                    if "registered_clients" not in self.config["security"]["oauth"]["clients"]:
+                        self.config["security"]["oauth"]["clients"]["registered_clients"] = []
+
+                    clients = self.config["security"]["oauth"]["clients"]["registered_clients"]
+
+                    # Check if client already exists
+                    for c in clients:
+                        if c.get("client_id") == client_id:
+                            return JSONResponse({"error": "Client ID already exists"}, status_code=400)
+
+                    # Add new client
+                    new_client = {
+                        "client_id": client_id,
+                        "client_secret": client_secret,
+                        "redirect_uris": data.get("redirect_uris", ["http://localhost:*"]),
+                        "allowed_scopes": data.get("allowed_scopes", ["memory:read", "memory:write", "tools:execute"]),
+                        "grant_types": data.get("grant_types", ["authorization_code", "refresh_token", "client_credentials"])
+                    }
+                    clients.append(new_client)
+
+                    # Save configuration
+                    await self._save_config()
+
+                    return JSONResponse({
+                        "status": "success",
+                        "client_id": client_id,
+                        "client_secret": client_secret,
+                        "message": "Client created. Save the secret - it won't be shown again!"
+                    })
+
+            except Exception as e:
+                logger.error(f"OAuth clients error: {e}")
+                return JSONResponse({"error": str(e)}, status_code=500)
+
+        @self.mcp.custom_route("/admin/api/oauth/clients/{client_id}", methods=["DELETE"])
+        async def oauth_admin_delete_client(request):
+            """Admin API to delete OAuth client"""
+            if not await self._check_admin_auth(request):
+                return JSONResponse({"error": "Unauthorized"}, status_code=401)
+
+            try:
+                client_id = request.path_params.get("client_id")
+                if not client_id:
+                    return JSONResponse({"error": "client_id is required"}, status_code=400)
+
+                clients = self.config.get("security", {}).get("oauth", {}).get("clients", {}).get("registered_clients", [])
+
+                # Find and remove client
+                original_len = len(clients)
+                self.config["security"]["oauth"]["clients"]["registered_clients"] = [
+                    c for c in clients if c.get("client_id") != client_id
+                ]
+
+                if len(self.config["security"]["oauth"]["clients"]["registered_clients"]) == original_len:
+                    return JSONResponse({"error": "Client not found"}, status_code=404)
+
+                # Save configuration
+                await self._save_config()
+
+                return JSONResponse({
+                    "status": "success",
+                    "message": f"Client '{client_id}' deleted"
+                })
+
+            except Exception as e:
+                logger.error(f"OAuth delete client error: {e}")
+                return JSONResponse({"error": str(e)}, status_code=500)
+
+        logger.info("🔐 OAuth admin API endpoints registered: /admin/api/oauth/config, /admin/api/oauth/clients")
+
+    def _add_oauth_routes(self):
+        """Add OAuth 2.1 endpoints for MCP authentication"""
+        from starlette.responses import JSONResponse, Response, RedirectResponse
+        import json
+
+        # Protected Resource Metadata (RFC 9728)
+        @self.mcp.custom_route("/.well-known/oauth-protected-resource", methods=["GET"])
+        async def oauth_protected_resource_metadata(request):
+            """RFC 9728 Protected Resource Metadata for MCP clients"""
+            if not self.oauth_enabled:
+                return JSONResponse({"error": "OAuth not enabled"}, status_code=404)
+
+            host = request.headers.get('host', 'localhost')
+            scheme = "https" if request.url.scheme == "https" else "http"
+            resource_uri = f"{scheme}://{host}"
+
+            metadata = self.oauth_validator.get_protected_resource_metadata(resource_uri)
+            return JSONResponse(metadata)
+
+        # Authorization Server Metadata (RFC 8414)
+        @self.mcp.custom_route("/.well-known/oauth-authorization-server", methods=["GET"])
+        async def oauth_authorization_server_metadata(request):
+            """RFC 8414 Authorization Server Metadata"""
+            if not self.oauth_enabled or not self.oauth_server:
+                return JSONResponse({"error": "Built-in OAuth server not enabled"}, status_code=404)
+
+            metadata = self.oauth_server.get_authorization_server_metadata()
+            return JSONResponse(metadata)
+
+        # OAuth Token Endpoint
+        @self.mcp.custom_route("/oauth/token", methods=["POST"])
+        async def oauth_token(request):
+            """OAuth Token Endpoint - exchange code for tokens or refresh"""
+            if not self.oauth_enabled or not self.oauth_server:
+                return JSONResponse({"error": "Built-in OAuth server not enabled"}, status_code=404)
+
+            try:
+                # Parse form data or JSON
+                content_type = request.headers.get('content-type', '')
+                if 'application/x-www-form-urlencoded' in content_type:
+                    form = await request.form()
+                    data = dict(form)
+                else:
+                    data = await request.json()
+
+                grant_type = data.get('grant_type')
+
+                # Extract client credentials
+                client_id = data.get('client_id')
+                client_secret = data.get('client_secret')
+
+                # Check Authorization header for client credentials
+                auth_header = request.headers.get('authorization', '')
+                if auth_header.startswith('Basic '):
+                    import base64
+                    decoded = base64.b64decode(auth_header[6:]).decode()
+                    if ':' in decoded:
+                        client_id, client_secret = decoded.split(':', 1)
+
+                if grant_type == 'authorization_code':
+                    result = self.oauth_server.exchange_code_for_tokens(
+                        code=data.get('code'),
+                        client_id=client_id,
+                        client_secret=client_secret,
+                        redirect_uri=data.get('redirect_uri'),
+                        code_verifier=data.get('code_verifier')
+                    )
+                elif grant_type == 'refresh_token':
+                    result = self.oauth_server.refresh_access_token(
+                        refresh_token=data.get('refresh_token'),
+                        client_id=client_id,
+                        client_secret=client_secret
+                    )
+                elif grant_type == 'client_credentials':
+                    result = self.oauth_server.client_credentials_grant(
+                        client_id=client_id,
+                        client_secret=client_secret,
+                        scopes=data.get('scope', '').split() if data.get('scope') else None
+                    )
+                else:
+                    return JSONResponse({
+                        "error": "unsupported_grant_type",
+                        "error_description": f"Grant type '{grant_type}' is not supported"
+                    }, status_code=400)
+
+                if not result:
+                    return JSONResponse({
+                        "error": "invalid_grant",
+                        "error_description": "The provided authorization grant is invalid"
+                    }, status_code=400)
+
+                return JSONResponse(result)
+
+            except Exception as e:
+                logger.error(f"OAuth token error: {e}")
+                return JSONResponse({
+                    "error": "server_error",
+                    "error_description": str(e)
+                }, status_code=500)
+
+        logger.info("🔐 OAuth endpoints registered: /.well-known/oauth-protected-resource, /oauth/token")
+
+    async def _check_oauth_auth(self, request) -> tuple:
+        """
+        Check OAuth authentication for SSE endpoint.
+
+        Returns: (is_valid: bool, result: dict)
+            result contains either 'claims' if valid or 'error'/'www_authenticate' if not
+        """
+        auth_header = request.headers.get('Authorization')
+
+        # If OAuth is enabled, require OAuth token
+        if self.oauth_enabled:
+            if not auth_header or not auth_header.startswith('Bearer '):
+                host = request.headers.get('host', 'localhost')
+                return False, {
+                    "error": "unauthorized",
+                    "www_authenticate": f'Bearer resource_metadata="https://{host}/.well-known/oauth-protected-resource"'
+                }
+
+            token = auth_header.split(' ')[1]
+            host = request.headers.get('host', 'localhost')
+            result = await self.oauth_validator.validate_token(token, resource=f"https://{host}")
+
+            if not result.get('valid'):
+                return False, {
+                    "error": result.get('error', 'invalid_token'),
+                    "www_authenticate": f'Bearer error="invalid_token", error_description="{result.get("error", "")}"'
+                }
+
+            return True, {"claims": result.get('claims', {}), "scopes": result.get('scopes', [])}
+
+        # Fall back to existing Bearer token auth
+        if auth_header and auth_header.startswith('Bearer '):
+            token = auth_header.split(' ')[1]
+            valid, payload = self.auth.validate_jwt_token(token)
+            if valid:
+                return True, {"claims": payload}
+
+        # Allow unauthenticated if auth is completely disabled
+        if not self.config.get('security', {}).get('enable_auth', True):
+            return True, {"anonymous": True}
+
+        return False, {"error": "Authentication required"}
+
+    def _add_oauth_middleware(self):
+        """Add OAuth middleware for SSE endpoint protection"""
+        from starlette.middleware.base import BaseHTTPMiddleware
+        from starlette.responses import JSONResponse, Response
+        import json
+
+        if not self.oauth_enabled:
+            logger.info("OAuth middleware not added (OAuth disabled)")
+            return
+
+        server = self  # Reference to self for use in middleware
+
+        class OAuthMiddleware(BaseHTTPMiddleware):
+            async def dispatch(self, request, call_next):
+                # Only protect SSE endpoint with OAuth
+                if request.url.path == "/sse":
+                    is_valid, result = await server._check_oauth_auth(request)
+
+                    if not is_valid:
+                        # Return 401 with WWW-Authenticate header per MCP spec
+                        error_response = {"error": result.get("error", "unauthorized")}
+                        headers = {}
+                        if "www_authenticate" in result:
+                            headers["WWW-Authenticate"] = result["www_authenticate"]
+
+                        return Response(
+                            content=json.dumps(error_response),
+                            status_code=401,
+                            headers=headers,
+                            media_type="application/json"
+                        )
+
+                return await call_next(request)
+
+        # Add middleware to FastMCP
+        try:
+            self.mcp.add_middleware(OAuthMiddleware)
+            logger.info("🔐 OAuth middleware added for SSE endpoint protection")
+        except Exception as e:
+            logger.warning(f"Could not add OAuth middleware: {e}")
 
     def _add_dashboard_routes(self):
         """Add enhanced dashboard routes"""
