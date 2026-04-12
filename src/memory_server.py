@@ -7,6 +7,7 @@ Enables multi-agent collaboration across DevOps infrastructure via collective AI
 
 import asyncio
 import threading
+import concurrent.futures
 import json
 import os
 import time
@@ -21,6 +22,7 @@ import socket
 import redis
 import chromadb
 from chromadb.config import Settings
+
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import (
@@ -121,6 +123,11 @@ def _serialize_metadata(metadata: Dict[str, Any]) -> Dict[str, Any]:
         else:
             serialized[key] = str(value)
     return serialized
+
+# Dedicated thread pool for ChromaDB operations
+# ChromaDB's Rust bindings (Tokio) crash when used inside Python's asyncio event loop
+# Running in a dedicated thread pool isolates Tokio from asyncio
+_chroma_executor = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix='chroma')
 
 class MemoryStorage:
     """ClaudeOps hAIveMind - ChromaDB vector storage with Redis caching for multi-agent DevOps collaboration"""
@@ -520,7 +527,7 @@ class MemoryStorage:
         except Exception as e:
             logger.warning(f"⚠️ Neural bridge connection failed: {e} - hive mind synchronization offline")
             self.redis_client = None
-
+    
     # ===== Redis agent set maintenance =====
     def _cleanup_stale_agents_once(self) -> int:
         """Remove agent IDs from active_agents with no corresponding agent hash.
@@ -687,20 +694,18 @@ class MemoryStorage:
         if metadata:
             memory_metadata.update(metadata)
         
-        # Store in ChromaDB (embedding is generated automatically) with timeout protection
+        # Store in ChromaDB via dedicated thread pool (Rust bindings crash with asyncio)
         try:
-            await asyncio.wait_for(
-                asyncio.get_event_loop().run_in_executor(
-                    None,
-                    lambda: collection.add(
-                        documents=[content],
-                        metadatas=[_serialize_metadata(memory_metadata)],
-                        ids=[memory_id]
-                    )
-                ),
-                timeout=20.0
+            loop = asyncio.get_running_loop()
+            await loop.run_in_executor(
+                _chroma_executor,
+                lambda: collection.add(
+                    documents=[content],
+                    metadatas=[_serialize_metadata(memory_metadata)],
+                    ids=[memory_id]
+                )
             )
-            
+
             logger.info(f"📝 Knowledge absorbed into hive mind - memory {memory_id} integrated into {category} cluster")
             
         except Exception as e:
@@ -762,10 +767,14 @@ class MemoryStorage:
             except Exception as e:
                 logger.warning(f"Failed to retrieve from Redis cache: {e}")
         
-        # Search all collections for the memory
+        # Search all collections for the memory (use executor for ChromaDB)
+        loop = asyncio.get_running_loop()
         for category, collection in self.collections.items():
             try:
-                result = collection.get(ids=[memory_id])
+                result = await loop.run_in_executor(
+                    _chroma_executor,
+                    lambda c=collection: c.get(ids=[memory_id])
+                )
                 if result['documents']:
                     metadata = result['metadatas'][0] if result['metadatas'] else {}
                     
@@ -841,17 +850,15 @@ class MemoryStorage:
                     # Will filter after retrieval
                     pass
                 
-                # Perform semantic search with timeout protection
-                results = await asyncio.wait_for(
-                    asyncio.get_event_loop().run_in_executor(
-                        None,
-                        lambda: collection.query(
-                            query_texts=[query],
-                            n_results=min(limit, 50),  # ChromaDB limit per query
-                            where=where_filter if where_filter else None
-                        )
-                    ),
-                    timeout=25.0  # Timeout for complex embedding searches
+                # Perform semantic search in dedicated thread pool (ChromaDB Rust bindings crash with asyncio)
+                loop = asyncio.get_running_loop()
+                results = await loop.run_in_executor(
+                    _chroma_executor,
+                    lambda: collection.query(
+                        query_texts=[query],
+                        n_results=min(limit, 50),
+                        where=where_filter if where_filter else None
+                    )
                 )
                 
                 # Process results - ChromaDB query returns nested arrays, so access first level
@@ -945,17 +952,14 @@ class MemoryStorage:
                 if user_id:
                     where_filter["user_id"] = user_id
                 
-                # Get all memories (ChromaDB doesn't have great time filtering)
-                # We'll filter by time after retrieval, with timeout protection
-                results = await asyncio.wait_for(
-                    asyncio.get_event_loop().run_in_executor(
-                        None,
-                        lambda: collection.get(
-                            where=where_filter if where_filter else None,
-                            limit=limit * 2  # Get more to filter by time
-                        )
-                    ),
-                    timeout=25.0
+                # Get all memories via dedicated thread pool (Rust bindings crash with asyncio)
+                loop = asyncio.get_running_loop()
+                results = await loop.run_in_executor(
+                    _chroma_executor,
+                    lambda: collection.get(
+                        where=where_filter if where_filter else None,
+                        limit=limit * 2  # Get more to filter by time
+                    )
                 )
                 
                 if results['documents']:
@@ -1212,20 +1216,25 @@ class MemoryStorage:
             'source': source
         }
     
-    def get_collection_info(self) -> Dict[str, Dict[str, Any]]:
-        """Get information about all collections"""
-        info = {}
-        for category, collection in self.collections.items():
-            try:
-                count = collection.count()
-                info[category] = {
-                    "count": count,
-                    "name": collection.name
-                }
-            except Exception as e:
-                logger.error(f"Failed to get info for collection {category}: {e}")
-                info[category] = {"count": 0, "error": str(e)}
-        return info
+    async def get_collection_info(self) -> Dict[str, Dict[str, Any]]:
+        """Get information about all collections (async, uses executor for ChromaDB)"""
+        def _get_all_counts():
+            # Run all ChromaDB operations in a single sync function to minimize context switches
+            info = {}
+            for category, collection in self.collections.items():
+                try:
+                    count = collection.count()
+                    info[category] = {
+                        "count": count,
+                        "name": collection.name
+                    }
+                except Exception as e:
+                    logger.error(f"Failed to get info for collection {category}: {e}")
+                    info[category] = {"count": 0, "error": str(e)}
+            return info
+
+        # Run all ChromaDB ops in one thread to avoid Tokio/asyncio conflicts
+        return await asyncio.to_thread(_get_all_counts)
     
     async def get_project_memories(self, 
                                   category: Optional[str] = None,
@@ -1256,10 +1265,14 @@ class MemoryStorage:
                 if user_id:
                     where_filter["user_id"] = user_id
                 
-                # Get memories for this project
-                results = collection.get(
-                    where=where_filter,
-                    limit=limit
+                # Get memories for this project (use executor for ChromaDB)
+                loop = asyncio.get_running_loop()
+                results = await loop.run_in_executor(
+                    _chroma_executor,
+                    lambda: collection.get(
+                        where=where_filter,
+                        limit=limit
+                    )
                 )
                 
                 if results['documents']:
@@ -1316,13 +1329,11 @@ class MemoryStorage:
         
         for cat_name, collection in collections_to_check.items():
             try:
-                # Get all memories to analyze machines with timeout protection
-                results = await asyncio.wait_for(
-                    asyncio.get_event_loop().run_in_executor(
-                        None, 
-                        lambda: collection.get(limit=10000)  # Large limit to get all
-                    ),
-                    timeout=30.0
+                # Get all memories via dedicated thread pool (Rust bindings crash with asyncio)
+                loop = asyncio.get_running_loop()
+                results = await loop.run_in_executor(
+                    _chroma_executor,
+                    lambda: collection.get(limit=10000)
                 )
                 
                 if results['metadatas']:
@@ -3365,7 +3376,7 @@ class MemoryMCPServer:
 
         # Register tools
         self._register_tools()
-    
+
     def _register_tools(self):
         """Register MCP tools"""
         
@@ -4124,7 +4135,6 @@ class MemoryMCPServer:
                 elif name == "retrieve_memory":
                     memory = await self.storage.retrieve_memory(arguments["memory_id"])
                     if memory:
-                        # Enhance with format guidance on first access
                         return [TextContent(type="text", text=_enhance_memory_response(memory, "retrieve_memory"))]
                     else:
                         return [TextContent(type="text", text="Memory not found")]
@@ -4139,16 +4149,14 @@ class MemoryMCPServer:
 
                 elif name == "search_memories":
                     memories = await self.storage.search_memories(**arguments)
-                    # Enhance with format guidance on first access
                     return [TextContent(type="text", text=_enhance_memory_response(memories, "search_memories"))]
 
                 elif name == "get_recent_memories":
                     memories = await self.storage.get_recent_memories(**arguments)
-                    # Enhance with format guidance on first access
                     return [TextContent(type="text", text=_enhance_memory_response(memories, "get_recent_memories"))]
                 
                 elif name == "get_memory_stats":
-                    stats = self.storage.get_collection_info()
+                    stats = await self.storage.get_collection_info()
                     return [TextContent(type="text", text=json.dumps(stats, indent=2))]
 
                 # ============ Format System Tools ============
@@ -4713,6 +4721,7 @@ class MemoryMCPServer:
 
                     return [TextContent(type="text", text=json.dumps(result, indent=2))]
 
+                # ========================================================================
                 else:
                     raise ValueError(f"Unknown tool: {name}")
             
@@ -4730,24 +4739,32 @@ class MemoryMCPServer:
             )
 
 def main():
-    """Main entry point"""
+    """Main entry point - STDIO DISABLED, USE SSE INSTEAD"""
     import sys
-    
-    # Print hAIveMind startup art
+
+    # STDIO SERVER DISABLED - hAIveMind uses SSE transport exclusively
+    print("""
+╔═══════════════════════════════════════════════════════════════╗
+║  ⚠️  STDIO SERVER DISABLED - USE SSE TRANSPORT INSTEAD  ⚠️    ║
+║                                                               ║
+║  The stdio memory_server.py is deprecated.                    ║
+║                                                               ║
+║  Configure your MCP client with SSE transport:                ║
+║    "haivemind": {                                             ║
+║      "type": "sse",                                           ║
+║      "url": "http://localhost:8900/sse"                       ║
+║    }                                                          ║
+║                                                               ║
+║  Start the SSE server via systemd:                            ║
+║    sudo systemctl start haivemind-remote-mcp.service          ║
+╚═══════════════════════════════════════════════════════════════╝
+""")
+    sys.exit(0)  # Exit cleanly - do not run stdio server
+
+    # ORIGINAL CODE BELOW - UNREACHABLE (kept for reference if needed later)
     print("""
 ╭─────────────────────────────────────────────────────────────╮
-│                                                             │
-│    ██╗  ██╗ █████╗ ██╗██╗   ██╗███████╗███╗   ███╗██╗███╗   ██╗██████╗ │
-│    ██║  ██║██╔══██╗██║██║   ██║██╔════╝████╗ ████║██║████╗  ██║██╔══██╗│
-│    ███████║███████║██║██║   ██║█████╗  ██╔████╔██║██║██╔██╗ ██║██║  ██║│
-│    ██╔══██║██╔══██║██║╚██╗ ██╔╝██╔══╝  ██║╚██╔╝██║██║██║╚██╗██║██║  ██║│
-│    ██║  ██║██║  ██║██║ ╚████╔╝ ███████╗██║ ╚═╝ ██║██║██║ ╚████║██████╔╝│
-│    ╚═╝  ╚═╝╚═╝  ╚═╝╚═╝  ╚═══╝  ╚══════╝╚═╝     ╚═╝╚═╝╚═╝  ╚═══╝╚═════╝ │
-│                                                             │
-│         🧠🤖 MCP Memory Server - Agent Node Starting 🤖🧠         │
-│                                                             │
-│              🔄 Initializing Collective Memory Hub...             │
-│                                                             │
+│    STDIO SERVER DISABLED - This code is unreachable         │
 ╰─────────────────────────────────────────────────────────────╯
     """)
     

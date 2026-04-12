@@ -23,3 +23,11 @@ pytest>=7.4.0
 pytest-playwright>=0.4.0
 jinja2>=3.1.2
 requests>=2.31.0
+
+# Missing dependencies added
+psutil
+pytz
+toml
+
+# Kuzu graph database for memory relationship tracking
+kuzu>=0.7.0
