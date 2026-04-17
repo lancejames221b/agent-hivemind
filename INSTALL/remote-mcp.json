@@ -8,11 +8,11 @@
       "4. OR merge the mcpServers section into your existing .mcp.json",
       "5. Ensure you have @modelcontextprotocol/server-http installed:",
       "   npm install -g @modelcontextprotocol/server-http",
-      "6. Test connection: curl http://lance-dev:8899/api/status"
+      "6. Test connection: curl http://192.168.1.90:8899/api/status"
     ],
     "_endpoints": {
-      "status": "GET http://lance-dev:8899/api/status",
-      "manual_sync": "POST http://lance-dev:8899/api/trigger-sync",
+      "status": "GET http://192.168.1.90:8899/api/status",
+      "manual_sync": "POST http://192.168.1.90:8899/api/trigger-sync",
       "websocket": "ws://lance-dev:8899/ws/{machine_id}"
     },
     "_memory_tools": [
@@ -23,7 +23,7 @@
       "get_memory_stats - View memory collection statistics"
     ],
     "_network_options": {
-      "tailscale_hostname": "http://lance-dev:8899",
+      "tailscale_hostname": "http://192.168.1.90:8899",
       "external_ip": "http://34.72.136.20:8899",
       "local_network": "http://10.128.0.3:8899"
     }
@@ -33,7 +33,7 @@
       "command": "npx",
       "args": [
         "@modelcontextprotocol/server-http",
-        "http://lance-dev:8899"
+        "http://192.168.1.90:8899"
       ],
       "env": {
         "HTTP_TIMEOUT": "30000"

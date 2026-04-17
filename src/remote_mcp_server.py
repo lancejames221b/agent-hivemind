@@ -343,13 +343,24 @@ NETWORK TOPOLOGY:
             user_id: Optional[str] = None,
             limit: int = 5,
             offset: int = 0,
-            semantic: bool = True,
+            semantic: Optional[bool] = None,
             scope: Optional[str] = None,
             include_global: bool = True,
             from_machines: Optional[List[str]] = None,
             exclude_machines: Optional[List[str]] = None
         ) -> str:
-            """Search memories with comprehensive filtering including machine, project, and sharing scope"""
+            """Search memories with comprehensive filtering including machine, project, and sharing scope.
+            semantic=None (default) auto-detects: temporal keywords -> False, concept keywords -> True.
+            semantic=False forces chronological/temporal search. semantic=True forces vector/embedding search."""
+            # Auto-detect search mode when not explicitly specified
+            if semantic is None:
+                q = query.lower()
+                semantic_signals = {"similar to", "pattern", "how does", "concept", "architecture",
+                                    "like ", "find anything", "best practice", "design", "what kind"}
+                temporal_signals = {"recent", "latest", "current", "yesterday", "last week", "last month",
+                                    "today", "now", "status", "state of", "is it still", "infrastructure",
+                                    "what is", "what was", "right now", "at the moment", "currently"}
+                semantic = any(s in q for s in semantic_signals) and not any(t in q for t in temporal_signals)
             try:
                 # Get more results to handle pagination
                 extended_limit = limit + offset + 50  # Get extra to ensure we have enough for pagination
@@ -1851,16 +1862,6 @@ Use `switch_project_context {target_name}` to activate."""
 
 
         
-        
-        
-        
-        
-        
-        
-
-        
-        
-
         @self.mcp.tool()
         async def get_timeline(memory_id: str, direction: str = "both", limit: int = 20) -> str:
             """Get the temporal chain of memories linked to a given memory node. direction: forward, backward, or both."""
@@ -1898,7 +1899,7 @@ Use `switch_project_context {target_name}` to activate."""
         async def get_relationships(memory_id: str) -> str:
             """Get all direct graph relationships (edges) for a specific memory node."""
             try:
-                rels = graph.get_relationships(memory_id)
+                rels = self.kuzu_mcp_tools._graph.get_relationships(memory_id)
                 return json.dumps({"memory_id": memory_id, "relationships": rels}, indent=2)
             except Exception as e:
                 return f"Error getting relationships: {str(e)}"

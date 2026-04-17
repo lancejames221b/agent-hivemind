@@ -10,9 +10,9 @@
     },
     "haivemind-remote": {
       "command": "python3",
-      "args": ["./mcp-client/src/haivemind-mcp-standalone.py", "--haivemind-url", "http://lance-dev:8900"],
+      "args": ["./mcp-client/src/haivemind-mcp-standalone.py", "--haivemind-url", "http://192.168.1.90:8900"],
       "env": {
-        "HAIVEMIND_URL": "http://lance-dev:8900",
+        "HAIVEMIND_URL": "http://192.168.1.90:8900",
         "HAIVEMIND_AGENT_ROLE": "remote_coordinator"
       }
     }

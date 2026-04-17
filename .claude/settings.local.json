@@ -6,7 +6,7 @@
       "WebFetch(domain:docs.anthropic.com)",
       "WebFetch(domain:modelcontextprotocol.io)",
       "WebFetch(domain:github.com)",
-      "Bash(/home/lj/memory-mcp/venv/bin/python -c \"from mcp.server import Server; from mcp.server.stdio import stdio_server; print(''MCP imports working'')\")",
+      "Bash(/home/generic/memory-mcp/venv/bin/python -c \"from mcp.server import Server; from mcp.server.stdio import stdio_server; print(''MCP imports working'')\")",
       "Bash(journalctl:*)",
       "Bash(lsof:*)",
       "Bash(curl:*)",
@@ -28,11 +28,11 @@
       "mcp__haivemind__retrieve_memory",
       "Bash(echo $MCP_SERVERS)",
       "Bash(env)",
-      "Read(/home/lj/ewitness-stack/.claude/**)",
-      "Read(/home/lj/ewitness-stack/.claude/**)",
-      "Read(/home/lj/.claude/**)",
-      "Read(/home/lj/ewitness-stack/**)",
-      "Read(/home/lj/ewitness-stack/**)",
+      "Read(/home/generic/ewitness-stack/.claude/**)",
+      "Read(/home/generic/ewitness-stack/.claude/**)",
+      "Read(/home/generic/.claude/**)",
+      "Read(/home/generic/ewitness-stack/**)",
+      "Read(/home/generic/ewitness-stack/**)",
       "Bash(npx @modelcontextprotocol/inspector:*)",
       "Bash(grep:*)",
       "mcp__haivemind__search_memories",
@@ -42,7 +42,7 @@
     "deny": [],
     "ask": [],
     "additionalDirectories": [
-      "/home/lj/"
+      "/home/generic/"
     ]
   }
 }

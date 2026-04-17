@@ -11,12 +11,12 @@ This document provides comprehensive guidance for implementing and using the Rem
 The Remote MCP Server supports both current and future transport methods:
 
 1. **SSE (Server-Sent Events)** - Current standard, being deprecated
-   - Endpoint: `http://lance-dev:8900/sse`
+   - Endpoint: `http://192.168.1.90:8900/sse`
    - Uses two endpoints: one for listening, one for sending
    - Supported by Claude Desktop and Claude Code
 
 2. **Streamable HTTP** - Future standard, recommended for new implementations
-   - Endpoint: `http://lance-dev:8900/mcp`
+   - Endpoint: `http://192.168.1.90:8900/mcp`
    - Single bidirectional endpoint
    - More efficient and simpler to implement
 
@@ -124,7 +124,7 @@ Add to Claude Desktop config:
       "command": "npx",
       "args": [
         "@modelcontextprotocol/server-http",
-        "http://lance-dev:8900/sse"
+        "http://192.168.1.90:8900/sse"
       ],
       "env": {
         "HTTP_TIMEOUT": "30000"
@@ -145,7 +145,7 @@ Create `.mcp.json` in project root:
       "command": "npx",
       "args": [
         "@modelcontextprotocol/server-http",
-        "http://lance-dev:8900/sse"
+        "http://192.168.1.90:8900/sse"
       ],
       "env": {
         "HTTP_TIMEOUT": "30000"
@@ -157,7 +157,7 @@ Create `.mcp.json` in project root:
 
 Or use CLI:
 ```bash
-claude mcp add --transport sse remote-memory http://lance-dev:8900/sse
+claude mcp add --transport sse remote-memory http://192.168.1.90:8900/sse
 ```
 
 ## Security & Authentication
@@ -222,13 +222,13 @@ sudo journalctl -u memory-remote-mcp -f
 
 ```bash
 # Check server health
-curl http://lance-dev:8900/health
+curl http://192.168.1.90:8900/health
 
 # Check SSE endpoint
-curl http://lance-dev:8900/sse
+curl http://192.168.1.90:8900/sse
 
 # Check Streamable HTTP endpoint  
-curl http://lance-dev:8900/mcp
+curl http://192.168.1.90:8900/mcp
 ```
 
 ### MCP Protocol Testing
@@ -238,7 +238,7 @@ curl http://lance-dev:8900/mcp
 npm install -g @modelcontextprotocol/inspector
 
 # Connect to remote server
-mcp-inspector http://lance-dev:8900/sse
+mcp-inspector http://192.168.1.90:8900/sse
 ```
 
 ### Client Testing
@@ -253,7 +253,7 @@ mcp-inspector http://lance-dev:8900/sse
 
 1. **Connection Failed**
    - Check Tailscale connectivity: `ping lance-dev`
-   - Verify server is running: `curl http://lance-dev:8900/health`
+   - Verify server is running: `curl http://192.168.1.90:8900/health`
    - Check firewall settings
 
 2. **Tools Not Available**
@@ -278,10 +278,10 @@ mcp-inspector http://lance-dev:8900/sse
 sudo journalctl -u memory-remote-mcp -f
 
 # Test memory operations
-curl -X POST http://lance-dev:8900/test-memory-operation
+curl -X POST http://192.168.1.90:8900/test-memory-operation
 
 # Verify machine context
-curl http://lance-dev:8900/debug/machine-context
+curl http://192.168.1.90:8900/debug/machine-context
 ```
 
 ## Migration Path

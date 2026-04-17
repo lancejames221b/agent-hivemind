@@ -2,7 +2,7 @@
 
 **Testing Date**: August 26, 2025  
 **Testing Environment**: hAIveMind Remote MCP Server  
-**Primary URL**: http://lance-dev:8900/admin/login.html  
+**Primary URL**: http://192.168.1.90:8900/admin/login.html  
 **Browser**: Perplexity Comet (AI-powered web browser)  
 **Tester**: Manual testing with AI assistance
 
@@ -11,11 +11,11 @@
 ## 🚀 PRE-TESTING SETUP
 
 ### Access Credentials
-- **Admin URL**: http://lance-dev:8900/admin/login.html
+- **Admin URL**: http://192.168.1.90:8900/admin/login.html
 - **Username**: `admin`
 - **Password**: `adminpassword` (from config.json line 372-373)
 - **Comet Auth Password**: Set via `COMET_AUTH_PASSWORD` environment variable (see docs/security-setup.md)
-- **API Base URL**: http://lance-dev:8900
+- **API Base URL**: http://192.168.1.90:8900
 - **Alternative Port**: 8901 (if port conflicts occur)
 
 ### Perplexity Comet Browser Setup
@@ -28,7 +28,7 @@
 
 ### Environment Validation
 ✅ **Step 1**: Verify server health  
-   - Navigate to: http://lance-dev:8900/health
+   - Navigate to: http://192.168.1.90:8900/health
    - Expected: `{"status":"healthy","server":"remote-memory-mcp"}`
 
 ✅ **Step 2**: Confirm authentication system  
@@ -42,7 +42,7 @@
 ### Phase 1: Authentication & Login System
 
 #### Test 1.1: Login Page Assessment
-**URL**: http://lance-dev:8900/admin/login.html
+**URL**: http://192.168.1.90:8900/admin/login.html
 
 **Perplexity Comet AI Assistance**:
 - Ask Comet: "Analyze this login form for security best practices"
@@ -92,7 +92,7 @@
 ### Phase 2: Dashboard Interface Testing
 
 #### Test 2.1: Main Dashboard
-**URL**: http://lance-dev:8900/admin/dashboard
+**URL**: http://192.168.1.90:8900/admin/dashboard
 
 **Perplexity Comet Commands**:
 - "Summarize the key metrics shown on this dashboard"
@@ -126,7 +126,7 @@
    - [ ] Tooltips and help text appear
 
 #### Test 2.2: Memory Browser Interface
-**URL**: http://lance-dev:8900/admin/memory.html
+**URL**: http://192.168.1.90:8900/admin/memory.html
 
 **Testing Focus**: hAIveMind memory system interface
 
@@ -157,7 +157,7 @@
 ### Phase 3: Kanban Board Testing
 
 #### Test 3.1: Kanban Interface
-**URL**: http://lance-dev:8900/admin/kanban
+**URL**: http://192.168.1.90:8900/admin/kanban
 
 **⚠️ KNOWN ISSUE**: Agent Kanban system has SQL syntax error - test may fail
 
@@ -197,7 +197,7 @@
 ### Phase 4: Vault Management Testing
 
 #### Test 4.1: Vault Interface
-**URL**: http://lance-dev:8900/admin/vault
+**URL**: http://192.168.1.90:8900/admin/vault
 
 **Security Focus**: Credential management system
 
@@ -230,7 +230,7 @@
 ### Phase 5: MCP Server Management
 
 #### Test 5.1: MCP Servers Interface
-**URL**: http://lance-dev:8900/admin/mcp_servers.html
+**URL**: http://192.168.1.90:8900/admin/mcp_servers.html
 
 **MCP Integration Testing**:
 

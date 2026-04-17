@@ -199,7 +199,7 @@ sqlite3 data/disaster_recovery.db ".schema"
   "mcpServers": {
     "remote-memory": {
       "command": "npx",
-      "args": ["@modelcontextprotocol/server-http", "http://lance-dev:8900/sse"],
+      "args": ["@modelcontextprotocol/server-http", "http://192.168.1.90:8900/sse"],
       "env": {"HTTP_TIMEOUT": "30000"}
     }
   }
@@ -208,7 +208,7 @@ sqlite3 data/disaster_recovery.db ".schema"
 
 ### For Claude Code CLI
 ```bash
-claude mcp add --transport http remote-memory http://lance-dev:8900/sse
+claude mcp add --transport http remote-memory http://192.168.1.90:8900/sse
 ```
 
 ## ClaudeOps Memory Categories

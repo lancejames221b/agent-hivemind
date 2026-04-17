@@ -183,7 +183,7 @@ hv-sync --hooks --verbose
 💡 Troubleshooting:
    1. Check Tailscale: tailscale status
    2. Verify orchestrator: ping lance-dev
-   3. Check MCP server: curl http://lance-dev:8900/health
+   3. Check MCP server: curl http://192.168.1.90:8900/health
    4. Retry with: hv-sync force
 ```
 

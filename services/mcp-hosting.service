@@ -7,9 +7,9 @@ Wants=network.target
 Type=simple
 User=lj
 Group=lj
-WorkingDirectory=/home/lj/memory-mcp
-Environment=PYTHONPATH=/home/lj/memory-mcp/src
-ExecStart=/home/lj/memory-mcp/venv/bin/python /home/lj/memory-mcp/src/mcp_hosting_server.py
+WorkingDirectory=/home/generic/memory-mcp
+Environment=PYTHONPATH=/home/generic/memory-mcp/src
+ExecStart=/home/generic/memory-mcp/venv/bin/python /home/generic/memory-mcp/src/mcp_hosting_server.py
 Restart=always
 RestartSec=10
 StandardOutput=journal
@@ -20,7 +20,7 @@ SyslogIdentifier=mcp-hosting
 NoNewPrivileges=true
 ProtectSystem=strict
 ProtectHome=true
-ReadWritePaths=/home/lj/memory-mcp/data
+ReadWritePaths=/home/generic/memory-mcp/data
 PrivateTmp=true
 ProtectKernelTunables=true
 ProtectKernelModules=true

@@ -2,12 +2,12 @@
   "mcpServers": {
     "haivemind-local": {
       "command": "python",
-      "args": ["/home/lj/memory-mcp/src/memory_server.py"],
+      "args": ["/home/generic/memory-mcp/src/memory_server.py"],
       "env": {}
     },
     "haivemind-remote": {
       "command": "npx",
-      "args": ["-y", "mcp-proxy", "--target", "http://lance-dev:8900/sse"],
+      "args": ["-y", "mcp-proxy", "--target", "http://192.168.1.90:8900/sse"],
       "env": {}
     }
   }

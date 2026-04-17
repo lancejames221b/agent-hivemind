@@ -92,7 +92,7 @@ class AgentDirectiveSystem:
                         "id": "configure_mcp",
                         "name": "Configure MCP Connection",
                         "action": "bash",
-                        "command": "claude mcp add --transport sse hAIveMind http://localhost:8900/sse 2>/dev/null || claude mcp add --transport sse hAIveMind http://lance-dev:8900/sse",
+                        "command": "claude mcp add --transport sse hAIveMind http://localhost:8900/sse 2>/dev/null || claude mcp add --transport sse hAIveMind http://192.168.1.90:8900/sse",
                         "success_condition": "contains:added",
                         "required": True
                     },

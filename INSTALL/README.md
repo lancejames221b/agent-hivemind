@@ -9,7 +9,7 @@ Distributed memory storage and synchronization for Claude and AI agents across m
 **Option 1: Automated Setup**
 ```bash
 # Copy and run the setup script
-curl -O http://lance-dev:8899/static/setup-remote.sh
+curl -O http://192.168.1.90:8899/static/setup-remote.sh
 bash setup-remote.sh
 ```
 
@@ -27,7 +27,7 @@ bash setup-remote.sh
          "command": "npx",
          "args": [
            "@modelcontextprotocol/server-http",
-           "http://lance-dev:8899"
+           "http://192.168.1.90:8899"
          ],
          "env": {
            "HTTP_TIMEOUT": "30000"
@@ -39,7 +39,7 @@ bash setup-remote.sh
 
 3. Test connection:
    ```bash
-   curl http://lance-dev:8899/api/status
+   curl http://192.168.1.90:8899/api/status
    ```
 
 ### For Local Machine (lance-dev)
@@ -61,7 +61,7 @@ sudo systemctl restart memory-mcp memory-sync
 
 The setup script will automatically detect the best connection method:
 
-1. **Tailscale (Recommended)**: `http://lance-dev:8899`
+1. **Tailscale (Recommended)**: `http://192.168.1.90:8899`
 2. **External IP**: `http://34.72.136.20:8899` 
 3. **Local Network**: `http://10.128.0.3:8899`
 
@@ -117,7 +117,7 @@ Compact: auth(key) → search(q) → JSON
 ### Connection Issues
 ```bash
 # Test direct connection
-curl http://lance-dev:8899/api/status
+curl http://192.168.1.90:8899/api/status
 
 # Check if port is open
 telnet lance-dev 8899
@@ -145,7 +145,7 @@ sudo lsof -i :8899
 cat .mcp.json | jq .
 
 # Test HTTP MCP server
-npx @modelcontextprotocol/server-http http://lance-dev:8899
+npx @modelcontextprotocol/server-http http://192.168.1.90:8899
 
 # Check Claude Code settings
 cat ~/.claude/settings.json
@@ -199,7 +199,7 @@ cat ~/.claude/settings.json
 
 For issues or questions:
 1. Check service logs: `sudo journalctl -u memory-sync -f`
-2. Test API endpoints: `curl http://lance-dev:8899/api/status`
+2. Test API endpoints: `curl http://192.168.1.90:8899/api/status`
 3. Verify network connectivity between machines
 4. Ensure Tailscale is running on all machines
 

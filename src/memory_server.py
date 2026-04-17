@@ -801,7 +801,7 @@ class MemoryStorage:
                              category: Optional[str] = None,
                              user_id: Optional[str] = None,
                              limit: int = 10,
-                             semantic: bool = True,
+                             semantic: Optional[bool] = None,
                              scope: Optional[str] = None,
                              include_global: bool = True,
                              from_machines: Optional[List[str]] = None,
@@ -827,6 +827,16 @@ class MemoryStorage:
         else:
             collections_to_search = self.collections
         
+        # Auto-detect search mode when not explicitly specified
+        if semantic is None:
+            q = query.lower()
+            semantic_signals = {"similar to", "pattern", "how does", "concept", "architecture",
+                                "like ", "find anything", "best practice", "design", "what kind"}
+            temporal_signals = {"recent", "latest", "current", "yesterday", "last week", "last month",
+                                "today", "now", "status", "state of", "is it still", "infrastructure",
+                                "what is", "what was", "right now", "at the moment", "currently"}
+            semantic = any(s in q for s in semantic_signals) and not any(t in q for t in temporal_signals)
+
         # Search each collection
         for cat_name, collection in collections_to_search.items():
             try:
@@ -834,42 +844,72 @@ class MemoryStorage:
                 where_filter = {}
                 if user_id:
                     where_filter["user_id"] = user_id
-                
+
                 # Add project filtering if specified
                 if scope == "project" and current_project.get("project_path"):
                     where_filter["project_path"] = current_project["project_path"]
                 elif scope == "machine-local":
                     where_filter["machine_id"] = current_machine
-                
-                # Add machine filtering
-                if from_machines:
-                    # ChromaDB doesn't support complex OR queries easily, so we'll filter post-query
-                    pass  # Will filter after retrieval
-                
-                if exclude_machines:
-                    # Will filter after retrieval
-                    pass
-                
-                # Perform semantic search in dedicated thread pool (ChromaDB Rust bindings crash with asyncio)
+
                 loop = asyncio.get_running_loop()
-                results = await loop.run_in_executor(
-                    _chroma_executor,
-                    lambda: collection.query(
-                        query_texts=[query],
-                        n_results=min(limit, 50),
-                        where=where_filter if where_filter else None
+
+                if semantic:
+                    # Vector similarity search via ChromaDB embeddings
+                    results = await loop.run_in_executor(
+                        _chroma_executor,
+                        lambda: collection.query(
+                            query_texts=[query],
+                            n_results=min(limit * 4, 200),
+                            where=where_filter if where_filter else None
+                        )
                     )
-                )
-                
-                # Process results - ChromaDB query returns nested arrays, so access first level
-                if results['documents'] and results['documents'][0]:
-                    docs = results['documents'][0]
-                    metas = results['metadatas'][0] 
-                    ids = results['ids'][0]
-                    for i, doc in enumerate(docs):
-                        metadata = metas[i]
+                    raw_docs = []
+                    if results['documents'] and results['documents'][0]:
+                        docs = results['documents'][0]
+                        metas = results['metadatas'][0]
+                        ids = results['ids'][0]
+                        distances = results.get('distances', [[]])[0]
+                        for i, doc in enumerate(docs):
+                            raw_docs.append({
+                                'id': ids[i],
+                                'doc': doc,
+                                'metadata': metas[i],
+                                'score': 1.0 - distances[i] if distances else 1.0
+                            })
+                else:
+                    # Temporal search: fetch all, keyword-filter, sort by created_at desc
+                    results = await loop.run_in_executor(
+                        _chroma_executor,
+                        lambda: collection.get(
+                            where=where_filter if where_filter else None,
+                            include=['documents', 'metadatas']
+                        )
+                    )
+                    raw_docs = []
+                    query_terms = query.lower().split()
+                    if results['documents']:
+                        for i, doc in enumerate(results['documents']):
+                            doc_lower = doc.lower()
+                            if any(term in doc_lower for term in query_terms):
+                                raw_docs.append({
+                                    'id': results['ids'][i],
+                                    'doc': doc,
+                                    'metadata': results['metadatas'][i],
+                                    'score': sum(doc_lower.count(t) for t in query_terms) / max(len(doc), 1)
+                                })
+                    # Sort by created_at descending (most recent first)
+                    raw_docs.sort(
+                        key=lambda x: x['metadata'].get('created_at', ''),
+                        reverse=True
+                    )
+
+                # Process raw_docs through common access-control filters
+                if raw_docs:
+                    for entry in raw_docs:
+                        doc = entry['doc']
+                        metadata = entry['metadata']
                         memory_machine = metadata.get('machine_id', '')
-                        
+
                         # Apply machine filtering
                         if from_machines and memory_machine not in from_machines:
                             continue
@@ -898,13 +938,13 @@ class MemoryStorage:
                                 continue
 
                         memory_data = {
-                            'id': ids[i],
+                            'id': entry['id'],
                             'content': doc,
                             'category': cat_name,
                             'context': metadata.get('context', ''),
                             'metadata': metadata,
                             'created_at': metadata.get('created_at', ''),
-                            'score': 1.0 - results['distances'][0][i] if results.get('distances') else 1.0
+                            'score': entry['score']
                         }
                         memories.append(memory_data)
                         
@@ -915,8 +955,11 @@ class MemoryStorage:
                 logger.error(f"Search failed in collection {cat_name}: {e}")
                 continue
         
-        # Sort by relevance score and limit results
-        memories.sort(key=lambda x: x.get('score', 0), reverse=True)
+        # Final sort: temporal mode -> most recent first; semantic mode -> highest score first
+        if semantic:
+            memories.sort(key=lambda x: x.get('score', 0), reverse=True)
+        else:
+            memories.sort(key=lambda x: x.get('created_at', ''), reverse=True)
         return memories[:limit]
     
     async def get_recent_memories(self,
@@ -3454,7 +3497,7 @@ class MemoryMCPServer:
                             "category": {"type": "string", "description": "Filter by category", "enum": ["project", "conversation", "agent", "global", "infrastructure", "incidents", "deployments", "monitoring", "runbooks", "security"]},
                             "user_id": {"type": "string", "description": "Filter by user ID"},
                             "limit": {"type": "integer", "description": "Maximum results", "default": 10},
-                            "semantic": {"type": "boolean", "description": "Use semantic search", "default": True},
+                            "semantic": {"type": "boolean", "description": "null/omit=auto-detect from query keywords; false=temporal/chronological (most recent first); true=vector/embedding similarity", "default": None},
                             "scope": {"type": "string", "description": "Search scope", "enum": ["project", "machine-local", "project-shared", "user-global"], "default": "project-shared"},
                             "include_global": {"type": "boolean", "description": "Include global memories in searches", "default": True},
                             "from_machines": {"type": "array", "items": {"type": "string"}, "description": "Only include memories from these machines"},

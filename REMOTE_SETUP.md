@@ -5,7 +5,7 @@ The Memory MCP server is now running on `lance-dev` and accessible via Tailscale
 ## Status
 
 ✅ **Memory MCP Server**: Running and connected to ChromaDB + Redis  
-✅ **Sync Service**: Running on `http://lance-dev:8899`  
+✅ **Sync Service**: Running on `http://192.168.1.90:8899`  
 ✅ **Tailscale Access**: Available at `lance-dev:8899`  
 ✅ **API Endpoints**: `/api/status`, `/api/sync`, `/ws/{machine_id}`
 
@@ -14,7 +14,7 @@ The Memory MCP server is now running on `lance-dev` and accessible via Tailscale
 ### Option 1: Use Claude Code CLI
 ```bash
 # Add remote MCP server via Claude Code
-claude mcp add --transport http remote-memory http://lance-dev:8899
+claude mcp add --transport http remote-memory http://192.168.1.90:8899
 ```
 
 ### Option 2: Manual .mcp.json Configuration
@@ -26,7 +26,7 @@ Copy this to your project's `.mcp.json`:
       "command": "npx",
       "args": [
         "@modelcontextprotocol/server-http", 
-        "http://lance-dev:8899"
+        "http://192.168.1.90:8899"
       ],
       "env": {
         "HTTP_TIMEOUT": "30000"
@@ -39,7 +39,7 @@ Copy this to your project's `.mcp.json`:
 ### Option 3: Use Setup Script
 ```bash
 # Run the automated setup script
-curl -s http://lance-dev:8899/setup.sh | bash
+curl -s http://192.168.1.90:8899/setup.sh | bash
 # or
 bash INSTALL/setup-remote.sh
 ```
@@ -65,7 +65,7 @@ Once connected, these MCP tools will be available in Claude Code:
 
 ```bash
 # Test API access
-curl http://lance-dev:8899/api/status
+curl http://192.168.1.90:8899/api/status
 
 # Should return:
 {

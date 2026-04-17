@@ -8,7 +8,7 @@
   },
   "storage": {
     "chromadb": {
-      "path": "/home/lj/memory-mcp/data/chroma",
+      "path": "/home/generic/dev/haivemind/haivemind-mcp-server/data/chroma",
       "embedding_model": "all-MiniLM-L6-v2",
       "anonymized_telemetry": false
     },
@@ -394,7 +394,8 @@
       "127.0.0.1",
       "10.0.0.0/8",
       "172.16.0.0/12",
-      "192.168.0.0/16"
+      "192.168.0.0/16",
+      "100.0.0.0/8"
     ],
     "rate_limiting": {
       "enabled": true,
@@ -427,7 +428,7 @@
       "use_nginx_proxy": true,
       "tailscale_serve": {
         "enabled": true,
-        "endpoint": "https://lance-dev.fin-snares.ts.net:8443",
+        "endpoint": "https://192.168.1.90:8443",
         "sse_path": "/sse"
       },
       "letsencrypt": {

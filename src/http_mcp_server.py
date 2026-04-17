@@ -228,7 +228,7 @@ class HTTPMCPServer:
         
         # Start the stdio MCP server process
         process = await asyncio.create_subprocess_exec(
-            "python3", "/home/lj/haivemind-mcp-server/src/memory_server.py",
+            "python3", "/home/generic/haivemind-mcp-server/src/memory_server.py",
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE
@@ -281,8 +281,8 @@ class HTTPMCPServer:
 def main():
     server = HTTPMCPServer()
     print("Starting HTTP MCP Server on port 8900...")
-    print("MCP endpoint: http://lance-dev:8900/mcp")
-    print("Health check: http://lance-dev:8900/health")
+    print("MCP endpoint: http://192.168.1.90:8900/mcp")
+    print("Health check: http://192.168.1.90:8900/health")
     server.run(port=8900)
 
 if __name__ == "__main__":
