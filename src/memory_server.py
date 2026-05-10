@@ -97,6 +97,16 @@ except ImportError as e:
     FORMAT_GUIDE_COMPACT = ""
     logger.warning(f"Memory format system not available: {e}")
 
+# Import Offline-First P2P Sync Queue (no network required)
+try:
+    from src.offline_sync_queue import OfflineSyncQueue, utc_now_iso
+    OFFLINE_SYNC_AVAILABLE = True
+except ImportError:
+    OfflineSyncQueue = None  # type: ignore[assignment]
+    utc_now_iso = None  # type: ignore[misc,assignment]
+    OFFLINE_SYNC_AVAILABLE = False
+    logger.warning("Offline sync queue not available — memories will save to ChromaDB only")
+
 # Logger already setup above
 
 # Confidentiality levels for PII/sensitive data protection
@@ -160,6 +170,9 @@ class MemoryStorage:
         if FORMAT_SYSTEM_AVAILABLE:
             self.format_system = get_format_system(self.redis_client)
             logger.info(f"Format system initialized (v{FORMAT_VERSION})")
+        
+        # Initialize offline-first P2P sync queue
+        self._init_offline_sync_queue()
     
     def _get_machine_id(self) -> str:
         """Get unique machine identifier"""
@@ -192,6 +205,89 @@ class MemoryStorage:
         agent_id = f"{base_id}-{timestamp}"
         
         return agent_id
+    
+    def _init_offline_sync_queue(self) -> None:
+        """Initialize the offline-first SQLite sync queue.
+
+        Reads config from sync.offline_cache. Falls back to defaults if missing.
+        Non-critical — failures are logged as warnings, never raised.
+        """
+        try:
+            oc = self.config.get("sync", {}).get("offline_cache", {})
+            if not oc.get("enabled", True):
+                self.offline_sync_queue = None
+                return
+            db_path = oc.get("path", "data/offline_sync_queue.db")
+            # Ensure directory exists
+            Path(db_path).parent.mkdir(parents=True, exist_ok=True)
+            self.offline_sync_queue = OfflineSyncQueue(db_path, self.machine_id)
+            self.offline_sync_queue.initialize()
+            logger.info("Offline sync queue initialized at %s", db_path)
+        except Exception as e:
+            logger.warning("Offline sync queue init failed: %s — ChromaDB storage still works", e)
+            self.offline_sync_queue = None
+    
+    def _get_sync_vector_clock(self) -> Dict[str, int]:
+        """Return a minimal vector clock for this machine.
+
+        Uses the local sequence from the queue if available, falls back to
+        wall-clock timestamp.
+        """
+        try:
+            if self.offline_sync_queue and hasattr(self.offline_sync_queue, "_connect"):
+                # Get last sequence from local_sequences table
+                with self.offline_sync_queue._connect() as con:
+                    row = con.execute(
+                        "SELECT sequence FROM local_sequences WHERE machine_id=?",
+                        (self.machine_id,),
+                    ).fetchone()
+                seq = row["sequence"] if row else 0
+                return {self.machine_id: seq}
+        except Exception:
+            pass
+        return {self.machine_id: int(time.time())}
+
+    def _is_sync_queue_eligible(self, metadata: Dict[str, Any]) -> bool:
+        conf_level = metadata.get("confidentiality_level", "normal")
+        if conf_level in ("confidential", "pii"):
+            return False
+
+        sync_enabled = str(metadata.get("sync_enabled", "true")).lower() == "true"
+        scope = metadata.get("scope", "")
+        return sync_enabled or scope in ("project-shared", "user-global", "team-global")
+    
+    async def _record_sync_event_for_memory(
+        self, *, memory_id: str, operation: str, category: str,
+        content: Optional[str], metadata: Dict[str, Any]
+    ) -> None:
+        """Record a sync event in the local offline queue after a memory write.
+
+        This is called AFTER ChromaDB succeeds. If the queue fails, we log a warning
+        but do not raise — the memory is already safely stored in ChromaDB.
+
+        Confidential/pii memories are silently skipped (never queued for outbound sync).
+        """
+        if not self.offline_sync_queue:
+            return
+        try:
+            conf_level = metadata.get("confidentiality_level", "normal")
+            vector_clock = self._get_sync_vector_clock()
+            
+            self.offline_sync_queue.record_event(
+                memory_id=memory_id,
+                operation=operation,  # type: ignore[arg-type]
+                category=category,
+                content=content,
+                metadata=metadata,
+                sync_enabled=self._is_sync_queue_eligible(metadata),
+                confidentiality_level=conf_level,
+                vector_clock=vector_clock,
+            )
+        except Exception as e:
+            logger.warning(
+                "Offline sync queue event recording failed for %s: %s",
+                memory_id, e,
+            )
     
     def _init_agent_registry(self):
         """Initialize agent registry in Redis"""
@@ -737,6 +833,15 @@ class MemoryStorage:
                 
             except Exception as e:
                 logger.warning(f"Failed to cache memory in Redis: {e}")
+        
+        # Record sync event for offline-first P2P propagation
+        await self._record_sync_event_for_memory(
+            memory_id=memory_id,
+            operation="upsert",
+            category=category,
+            content=content,
+            metadata=memory_metadata,
+        )
         
         return memory_id
     
@@ -2149,6 +2254,19 @@ class MemoryStorage:
                 # Hard delete - permanently remove from ChromaDB and Redis
                 deleted_from_collections = []
                 
+                # Record sync event for hard delete (metadata still available from memory retrieval)
+                original_metadata = memory.get('metadata', {})
+                sync_conf_level = original_metadata.get('confidentiality_level', 'normal')
+                sync_enabled = self._is_sync_queue_eligible(original_metadata)
+                if sync_enabled and sync_conf_level not in ('confidential', 'pii'):
+                    await self._record_sync_event_for_memory(
+                        memory_id=memory_id,
+                        operation="delete",
+                        category=original_metadata.get('category', 'global'),
+                        content=None,
+                        metadata={**original_metadata, '_deleted_at': current_time.isoformat()},
+                    )
+                
                 # Remove from ChromaDB collections
                 for collection_name, collection in self.collections.items():
                     try:
@@ -2214,6 +2332,15 @@ class MemoryStorage:
                             break
                     except Exception as e:
                         logger.warning(f"Failed to soft delete in collection {collection_name}: {e}")
+                
+                # Record sync event for soft delete
+                await self._record_sync_event_for_memory(
+                    memory_id=memory_id,
+                    operation="soft_delete",
+                    category=updated_metadata.get('category', 'global'),
+                    content=None,
+                    metadata={**updated_metadata, '_deleted_at': current_time.isoformat()},
+                )
                 
                 # Store in Redis recycle bin
                 if self.redis_client:
@@ -2360,6 +2487,15 @@ class MemoryStorage:
                     logger.error(f"Failed to update memory in collection: {e}")
                     return {"error": f"Failed to update memory: {e}", "memory_id": memory_id}
 
+            # Record sync event for offline-first P2P propagation
+            await self._record_sync_event_for_memory(
+                memory_id=memory_id,
+                operation="update",
+                category=new_category,
+                content=updated_content,
+                metadata=updated_metadata,
+            )
+            
             # Update Redis cache
             if self.redis_client:
                 try:

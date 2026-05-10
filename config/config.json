@@ -23,9 +23,20 @@
     "auth_db": "data/auth.db"
   },
   "sync": {
+    "mode": "p2p-offline-first",
     "enable_remote_sync": true,
     "sync_interval": 30,
     "conflict_resolution": "timestamp",
+    "allow_remote_hard_delete": false,
+    "offline_cache": {
+      "enabled": true,
+      "path": "data/offline_sync_queue.db",
+      "batch_size": 250,
+      "max_attempts_before_backoff": 3,
+      "base_backoff_seconds": 30,
+      "max_backoff_seconds": 900,
+      "retain_acked_days": 30
+    },
     "discovery": {
       "tailscale_enabled": true,
       "machines": [

@@ -7,12 +7,13 @@ Enables sharing Claude memory across multiple machines via Tailscale network
 import asyncio
 import json
 import logging
+import os
 import socket
 import subprocess
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Literal, Optional, Set
 
 import redis
 import uvicorn
@@ -21,6 +22,16 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import httpx
+import chromadb
+from chromadb.config import Settings
+
+# Import offline sync queue components for P2P event exchange
+from offline_sync_queue import (
+    OfflineSyncQueue,
+    SyncEvent as _OfflineSyncEvent,
+    sanitize_metadata,
+    utc_now_iso,
+)
 
 # Import rules sync components (disabled for basic operation)
 RulesSyncService = None
@@ -50,10 +61,54 @@ class MemoryUpdate(BaseModel):
     metadata: Optional[Dict[str, Any]] = None
     tags: Optional[List[str]] = None
 
+# ────────────── Event-based sync models (P2P) ──────────────
+
+class SyncEventModel(BaseModel):
+    """Single memory-sync event for P2P exchange."""
+
+    event_id: str
+    memory_id: str
+    operation: Literal["upsert", "update", "delete", "soft_delete", "recover"]
+    category: str
+    content: Optional[str] = None
+    metadata: Dict[str, Any] = {}
+    origin_machine: str
+    origin_sequence: int
+    vector_clock: Dict[str, int] = {}
+    created_at: str
+    updated_at: str
+    sync_enabled: bool = True
+    confidentiality_level: str = "normal"
+
+class EventSyncRequest(BaseModel):
+    """Batch of events to sync with a peer."""
+
+    machine_id: str
+    events: List[SyncEventModel]
+    vector_clock: Dict[str, int] = {}
+    since: Optional[str] = None
+
+class EventSyncResponse(BaseModel):
+    """Response from event sync endpoint."""
+
+    status: str = "success"
+    machine_id: str
+    accepted_event_ids: List[str] = []
+    duplicate_event_ids: List[str] = []
+    rejected_event_ids: List[str] = []
+    events: List[SyncEventModel] = []
+    vector_clock: Dict[str, int] = {}
+    queue_status: Dict[str, Any] = {}
+    compatibility_mode: bool = False
+
 class SyncRequest(BaseModel):
+    """Legacy full-snapshot sync request (kept for backward compat)."""
+
     machine_id: str
     memories: List[Dict[str, Any]]
     vector_clock: Dict[str, int]
+
+CONFLICT_RESOLUTION = "timestamp"
 
 class ConnectionManager:
     """Manages WebSocket connections for real-time sync"""
@@ -103,15 +158,50 @@ class ConnectionManager:
         for machine_id in disconnected:
             self.disconnect(machine_id)
 
+# ────────────── Offline-first P2P sync service ──────────────
+
+def _resolve_config_path() -> str:
+    """Resolve config file path: env var > local config/config.json > generic fallback."""
+    if os.environ.get("HAIVEMIND_CONFIG"):
+        return os.environ["HAIVEMIND_CONFIG"]
+    # Check current working directory first
+    local_config = Path("config/config.json")
+    if local_config.exists():
+        return str(local_config)
+    # Legacy default
+    fallback = "/home/generic/haivemind-mcp-server/config/config.json"
+    if Path(fallback).exists():
+        return fallback
+    # Try project root relative path
+    alt = "/home/yari/Dev/haivemind/config/config.json"
+    if Path(alt).exists():
+        return alt
+    raise FileNotFoundError(
+        "No config file found. Set HAIVEMIND_CONFIG or place config/config.json in CWD."
+    )
+
+
 class MemorySyncService:
-    """Service for synchronizing memories across machines"""
-    
+    """P2P memory sync service with offline-first SQLite event queue."""
+
     def __init__(self, config: Dict[str, Any]):
         self.config = config
         self.machine_id = self._get_machine_id()
         self.redis_client = None
         self.known_machines: Set[str] = set()
         self.vector_clock: Dict[str, int] = {self.machine_id: 0}
+        
+        # Initialize offline sync queue (local-first, durable)
+        self.offline_queue = None
+        try:
+            oc = config.get("sync", {}).get("offline_cache", {})
+            if oc.get("enabled", True):
+                db_path = oc.get("path", "data/offline_sync_queue.db")
+                self.offline_queue = OfflineSyncQueue(db_path, self.machine_id)
+                self.offline_queue.initialize()
+                logger.info("Offline sync queue initialized at %s", db_path)
+        except Exception as e:
+            logger.warning("Offline sync queue init failed: %s", e)
         
         # Initialize Redis
         self._init_redis()
@@ -171,41 +261,501 @@ class MemorySyncService:
             
             await asyncio.sleep(300)  # Check every 5 minutes
     
-    async def sync_with_machine(self, target_machine: str, port: int = 8899) -> bool:
-        """Sync memories with a specific machine"""
-        try:
-            # Get recent memories from local storage
-            # This would integrate with the MemoryStorage class
-            local_memories = await self._get_local_memories_for_sync()
-            
-            sync_data = SyncRequest(
-                machine_id=self.machine_id,
-                memories=local_memories,
-                vector_clock=self.vector_clock
-            )
-            
-            async with httpx.AsyncClient(timeout=30.0) as client:
-                # Try Tailscale address first
-                url = f"http://{target_machine}:{port}/api/sync"
-                response = await client.post(url, json=sync_data.dict())
+    async def run_periodic_sync(self) -> None:
+        """Background task: periodically sync with known peers.
+
+        Skips peers whose backoff has not expired. Never raises out of the loop.
+        """
+        sync_interval = self.config.get("sync", {}).get("sync_interval", 30)
+        while True:
+            try:
+                if not self.offline_queue or not self.known_machines:
+                    await asyncio.sleep(sync_interval)
+                    continue
                 
-                if response.status_code == 200:
-                    remote_data = response.json()
-                    await self._process_sync_response(remote_data)
-                    logger.info(f"Successfully synced with {target_machine}")
-                    return True
-                else:
-                    logger.warning(f"Sync failed with {target_machine}: {response.status_code}")
-                    return False
+                oc = self.config.get("sync", {}).get("offline_cache", {})
+                max_backoff = oc.get("max_backoff_seconds", 900)
+                
+                for peer in list(self.known_machines):
+                    # Check if backoff is active
+                    try:
+                        with self.offline_queue._connect() as con:
+                            row = con.execute(
+                                "SELECT backoff_until FROM peer_checkpoints WHERE peer_id=?",
+                                (peer,),
+                            ).fetchone()
+                        if row and row["backoff_until"]:
+                            backoff_ts = datetime.fromisoformat(row["backoff_until"])
+                            if datetime.now(timezone.utc) < backoff_ts:
+                                continue  # Still in backoff
+                    except Exception:
+                        pass  # No checkpoint or read error — proceed
                     
-        except Exception as e:
-            logger.error(f"Failed to sync with {target_machine}: {e}")
-            return False
+                    await self.sync_events_with_machine(peer)
+                
+            except Exception as e:
+                logger.error("Periodic sync loop error: %s", e)
+            
+            await asyncio.sleep(sync_interval)  # configurable interval
     
-    async def _get_local_memories_for_sync(self) -> List[Dict[str, Any]]:
-        """Get local memories that need to be synced"""
+    async def sync_events_with_machine(self, target_machine: str, port: int = 8899) -> bool:
+        """Send queued sync events to a peer and receive their events.
+
+        Uses the offline queue for bounded batches. On success, marks accepted
+        and duplicate events as acked for that peer.
+        """
+        if not self.offline_queue:
+            return False
+        
+        oc = self.config.get("sync", {}).get("offline_cache", {})
+        batch_size = oc.get("batch_size", 250)
+
+        # Pull pending events for this peer from the queue
+        _sync_events: List[Any] = []
         try:
-            # Import ChromaDB here to avoid circular imports
+            if not self.offline_queue:
+                return False
+            _sync_events = self.offline_queue.get_events_for_peer(target_machine, limit=batch_size)
+            if not _sync_events:
+                return False
+
+            # POST to peer's /api/sync/events endpoint
+            token = self.config.get("sync", {}).get("token", "your-api-token")
+            url = f"http://{target_machine}:{port}/api/sync/events"
+            event_models = [SyncEventModel(**evt.to_serializable()) for evt in _sync_events]
+
+            async with httpx.AsyncClient(timeout=30.0) as client:
+                payload = EventSyncRequest(
+                    machine_id=self.machine_id,
+                    events=event_models,
+                    vector_clock=dict(self.vector_clock),
+                )
+                response = await client.post(
+                    url,
+                    json=payload.model_dump(mode="json"),
+                    headers={"Authorization": f"Bearer {token}"},
+                )
+
+            if response.status_code == 200:
+                resp = EventSyncResponse(**response.json())
+
+                # Mark accepted + duplicate events as acked for this peer
+                all_done = set(resp.accepted_event_ids) | set(resp.duplicate_event_ids)
+                if all_done:
+                    self.offline_queue.mark_peer_acked(target_machine, all_done)
+
+                # Apply any returned events (pull from peer)
+                for remote_evt in resp.events:
+                    await self._apply_remote_event(remote_evt)
+
+                # Update vector clock from peer response
+                for machine, ts in resp.vector_clock.items():
+                    self.vector_clock[machine] = max(self.vector_clock.get(machine, 0), ts)
+
+                # Update checkpoint
+                self._update_peer_checkpoint(target_machine, success=True, event_count=len(resp.events))
+
+                logger.info("Synced %d events with %s (accepted=%d dup=%d pull=%d)",
+                            len(_sync_events), target_machine, len(resp.accepted_event_ids),
+                            len(resp.duplicate_event_ids), len(resp.events))
+                return True
+            else:
+                error_msg = response.text[:300]
+                self._mark_peer_failed_batch(target_machine, [e.event_id for e in _sync_events], error_msg)
+                logger.warning("Peer %s returned %d: %s", target_machine, response.status_code, error_msg)
+                return False
+
+        except Exception as e:
+            self._mark_peer_failed_batch(target_machine, [e.event_id for e in _sync_events], str(e))
+            logger.error("Failed to sync with %s: %s", target_machine, e)
+            return False
+
+    async def _apply_remote_event(self, event: SyncEventModel) -> Literal["accepted", "duplicate", "rejected"]:
+        """Apply a remote event to local ChromaDB if it hasn't been seen.
+
+        Returns the outcome: accepted, duplicate, or rejected.
+        """
+        # Reject confidential/pii events regardless of what the sender claims
+        if event.confidentiality_level in CONFIDENTIALITY_LEVELS_NO_SYNC:
+            logger.debug("Rejected remote event %s: confidentiality=%s",
+                         event.event_id, event.confidentiality_level)
+            return "rejected"
+
+        # Reject if peer says it's not sync-enabled
+        if not event.sync_enabled:
+            return "rejected"
+
+        # Insert into local queue (idempotent — returns False for duplicates)
+        remote_evt = _OfflineSyncEvent(
+            event_id=event.event_id,
+            memory_id=event.memory_id,
+            operation=event.operation,  # type: ignore[arg-type]
+            category=event.category,
+            content=event.content,
+            metadata=dict(event.metadata),
+            origin_machine=event.origin_machine,
+            origin_sequence=event.origin_sequence,
+            vector_clock=dict(event.vector_clock),
+            created_at=event.created_at,
+            updated_at=event.updated_at,
+            sync_enabled=True,  # We already filtered above
+            confidentiality_level=event.confidentiality_level,
+        )
+
+        inserted = self.offline_queue.upsert_remote_event(remote_evt) if self.offline_queue else False
+        if not inserted:
+            # Already seen — still ensure local ChromaDB has the memory
+            await self._ensure_chroma_has_memory(event)
+            return "duplicate"
+
+        # Apply to local ChromaDB based on operation type
+        if event.operation in ("upsert", "update", "recover"):
+            await self._upsert_memory_in_chroma(event)
+        elif event.operation in ("soft_delete",):
+            await self._apply_delete_in_chroma(event, soft=True)
+        elif event.operation == "delete":
+            allow_hard = self.config.get("sync", {}).get("allow_remote_hard_delete", False)
+            await self._apply_delete_in_chroma(event, soft=not allow_hard)
+
+        return "accepted"
+
+    async def _ensure_chroma_has_memory(self, event: SyncEventModel) -> None:
+        """If ChromaDB doesn't have this memory, do a pull from peer or skip."""
+        # For now: if already in queue, we'll get it from a full sync later.
+        # This is a no-op that ensures we don't break on duplicates.
+        pass
+
+    async def _upsert_memory_in_chroma(self, event: SyncEventModel) -> None:
+        """Upsert a memory into the local ChromaDB collection."""
+        try:
+            chroma_config = self.config["storage"]["chromadb"]
+            client = chromadb.PersistentClient(
+                path=chroma_config["path"],
+                settings=Settings(
+                    anonymized_telemetry=chroma_config.get("anonymized_telemetry", False),
+                    allow_reset=True,
+                ),
+            )
+
+            collection_name = f"{event.category}_memories"
+            try:
+                collection = client.get_collection(collection_name)
+            except ValueError:
+                # Collection doesn't exist yet — create it
+                collection = client.create_collection(
+                    name=collection_name,
+                    metadata={"category": event.category, "source": "p2p-sync"},
+                )
+
+            clean_meta = sanitize_metadata(dict(event.metadata))
+            # Add sync provenance metadata
+            clean_meta["synced_from_machine"] = event.origin_machine
+            clean_meta["last_synced_at"] = utc_now_iso()
+            clean_meta["sync_event_id"] = event.event_id
+
+            try:
+                existing = collection.get(ids=[event.memory_id])
+                if existing["documents"]:
+                    # Memory exists — compare (updated_at, event_id) lexicographically
+                    existing_meta = existing["metadatas"][0] if existing.get("metadatas") else {}
+                    remote_updated = clean_meta.get("updated_at", event.updated_at)
+                    existing_updated = existing_meta.get("updated_at", "")
+
+                    if remote_updated <= existing_updated:
+                        logger.debug("Remote event %s is older, skipping ChromaDB update",
+                                     event.event_id)
+                        return
+                    # Remote wins — update
+            except Exception:
+                pass  # Memory doesn't exist, will add below
+
+            collection.add(
+                documents=[event.content] if event.content else [""],
+                metadatas=[clean_meta],
+                ids=[event.memory_id],
+            )
+
+        except Exception as e:
+            logger.error("Failed to upsert memory %s from event %s: %s",
+                         event.memory_id, event.event_id, e)
+
+    async def _apply_delete_in_chroma(self, event: SyncEventModel, soft: bool = True) -> None:
+        """Apply a delete to local ChromaDB (soft by default).
+
+        Soft deletes mark metadata with deleted_at; hard deletes remove the document.
+        """
+        try:
+            chroma_config = self.config["storage"]["chromadb"]
+            client = chromadb.PersistentClient(
+                path=chroma_config["path"],
+                settings=Settings(
+                    anonymized_telemetry=chroma_config.get("anonymized_telemetry", False),
+                    allow_reset=True,
+                ),
+            )
+
+            collection_name = f"{event.category}_memories"
+            try:
+                collection = client.get_collection(collection_name)
+            except ValueError:
+                return  # No local copy to delete
+
+            if soft:
+                try:
+                    existing = collection.get(ids=[event.memory_id])
+                    if not existing["documents"]:
+                        return
+                    meta = dict(existing["metadatas"][0]) if existing.get("metadatas") else {}
+                    meta["deleted_at"] = utc_now_iso()
+                    meta["deleted_by"] = event.origin_machine
+                    meta["sync_event_id"] = event.event_id
+                    collection.update(
+                        ids=[event.memory_id],
+                        metadatas=[sanitize_metadata(meta)],
+                    )
+                except Exception as e:
+                    logger.error("Failed to soft-delete memory %s: %s", event.memory_id, e)
+            else:
+                collection.delete(ids=[event.memory_id])
+
+        except Exception as e:
+            logger.error("Failed to apply delete for memory %s: %s", event.memory_id, e)
+
+    async     def _update_peer_checkpoint(self, peer_id: str, success: bool, event_count: int = 0) -> None:
+        """Update the peer checkpoint record."""
+        if not self.offline_queue:
+            return
+        try:
+            now = utc_now_iso()
+            with self.offline_queue._connect() as con:
+                if success:
+                    con.execute(
+                        """INSERT OR REPLACE INTO peer_checkpoints
+                           (peer_id, last_success_at, last_event_count, backoff_until)
+                           VALUES (?, ?, ?, NULL)""",
+                        (peer_id, now, event_count),
+                    )
+                else:
+                    con.execute(
+                        """INSERT OR REPLACE INTO peer_checkpoints
+                           (peer_id, last_success_at, last_event_count, backoff_until)
+                           VALUES (?, ?, 0, ?)""",
+                        (peer_id, now),
+                    )
+        except Exception as e:
+            logger.warning("Failed to update checkpoint for %s: %s", peer_id, e)
+
+    def _mark_peer_failed_batch(self, peer_id: str, event_ids: List[str], error: str) -> None:
+        """Mark a batch of events as failed for a peer."""
+        if not self.offline_queue:
+            return
+        try:
+            oc = self.config.get("sync", {}).get("offline_cache", {})
+            max_attempts = oc.get("max_attempts_before_backoff", 3)
+
+            # Mark individual events as failed
+            self.offline_queue.mark_peer_failed(peer_id, event_ids, error)
+
+            # If max attempts exceeded, set backoff on checkpoint
+            if event_ids:
+                for eid in event_ids[:1]:  # Just check one as representative
+                    with self.offline_queue._connect() as con:
+                        row = con.execute(
+                            "SELECT attempts FROM peer_event_state WHERE peer_id=? AND event_id=?",
+                            (peer_id, eid),
+                        ).fetchone()
+                        if row and row["attempts"] >= max_attempts:
+                            self._update_peer_checkpoint(peer_id, success=False)
+        except Exception as e:
+            logger.warning("Failed to mark peer %s events failed: %s", peer_id, e)
+
+        # ── Peer checkpoint & failure helpers ───────────────────────
+        
+    def _update_peer_checkpoint(self, peer_id: str, success: bool, event_count: int = 0) -> None:
+        """Update the peer checkpoint record."""
+        if not self.offline_queue:
+            return
+        try:
+            now = utc_now_iso()
+            with self.offline_queue._connect() as con:
+                if success:
+                    con.execute(
+                        """INSERT OR REPLACE INTO peer_checkpoints
+                           (peer_id, last_success_at, last_event_count, backoff_until)
+                           VALUES (?, ?, ?, NULL)""",
+                        (peer_id, now, event_count),
+                    )
+                else:
+                    con.execute(
+                        """INSERT OR REPLACE INTO peer_checkpoints
+                           (peer_id, last_success_at, last_event_count, backoff_until)
+                           VALUES (?, NULL, 0, ?)""",
+                        (peer_id, now),
+                    )
+        except Exception as e:
+            logger.warning("Failed to update checkpoint for %s: %s", peer_id, e)
+
+    def _mark_peer_failed_batch(self, peer_id: str, event_ids: List[str], error: str) -> None:
+        """Mark a batch of events as failed for a peer."""
+        if not self.offline_queue:
+            return
+        try:
+            oc = self.config.get("sync", {}).get("offline_cache", {})
+            max_attempts = oc.get("max_attempts_before_backoff", 3)
+
+            # Mark individual events as failed
+            self.offline_queue.mark_peer_failed(peer_id, event_ids, error)
+
+            # If max attempts exceeded, set backoff on checkpoint
+            if event_ids:
+                for eid in event_ids[:1]:  # Just check one as representative
+                    with self.offline_queue._connect() as con:
+                        row = con.execute(
+                            "SELECT attempts FROM peer_event_state WHERE peer_id=? AND event_id=?",
+                            (peer_id, eid),
+                        ).fetchone()
+                        if row and row["attempts"] >= max_attempts:
+                            self._update_peer_checkpoint(peer_id, success=False)
+        except Exception as e:
+            logger.warning("Failed to mark peer %s events failed: %s", peer_id, e)
+
+
+
+
+    async def _apply_remote_event(self, event: SyncEventModel) -> Literal["accepted", "duplicate", "rejected"]:
+        """Apply a remote event to local ChromaDB if it hasn't been seen."""
+        # Reject confidential/pii events regardless of what the sender claims
+        if event.confidentiality_level in CONFIDENTIALITY_LEVELS_NO_SYNC:
+            logger.debug("Rejected remote event %s: confidentiality=%s",
+                         event.event_id, event.confidentiality_level)
+            return "rejected"
+
+        # Reject if peer says it's not sync-enabled
+        if not event.sync_enabled:
+            return "rejected"
+
+        # Insert into local queue (idempotent — returns False for duplicates)
+        remote_evt = _OfflineSyncEvent(
+            event_id=event.event_id,
+            memory_id=event.memory_id,
+            operation=event.operation,  # type: ignore[arg-type]
+            category=event.category,
+            content=event.content,
+            metadata=dict(event.metadata),
+            origin_machine=event.origin_machine,
+            origin_sequence=event.origin_sequence,
+            vector_clock=dict(event.vector_clock),
+            created_at=event.created_at,
+            updated_at=event.updated_at,
+            sync_enabled=True,  # Already filtered above
+            confidentiality_level=event.confidentiality_level,
+        )
+
+        inserted = self.offline_queue.upsert_remote_event(remote_evt) if self.offline_queue else False
+        if not inserted:
+            await self._ensure_chroma_has_memory(event)
+            return "duplicate"
+
+        if event.operation in ("upsert", "update", "recover"):
+            await self._upsert_memory_in_chroma(event)
+        elif event.operation in ("soft_delete",):
+            await self._apply_delete_in_chroma(event, soft=True)
+        elif event.operation == "delete":
+            allow_hard = self.config.get("sync", {}).get("allow_remote_hard_delete", False)
+            await self._apply_delete_in_chroma(event, soft=not allow_hard)
+
+        return "accepted"
+
+    async def _ensure_chroma_has_memory(self, event: SyncEventModel) -> None:
+        """If ChromaDB doesn't have this memory, log and skip (idempotent)."""
+        pass  # Duplicate events are handled by the queue; no-op.
+
+    async def _upsert_memory_in_chroma(self, event: SyncEventModel) -> None:
+        """Upsert a memory into the local ChromaDB collection."""
+        try:
+            chroma_config = self.config["storage"]["chromadb"]
+            client = chromadb.PersistentClient(
+                path=chroma_config["path"],
+                settings=Settings(
+                    anonymized_telemetry=chroma_config.get("anonymized_telemetry", False),
+                    allow_reset=True,
+                ),
+            )
+
+            collection_name = f"{event.category}_memories"
+            try:
+                collection = client.get_collection(collection_name)
+            except ValueError:
+                collection = client.create_collection(
+                    name=collection_name,
+                    metadata={"category": event.category, "source": "p2p-sync"},
+                )
+
+            clean_meta = sanitize_metadata(dict(event.metadata))
+            clean_meta["synced_from_machine"] = event.origin_machine
+            clean_meta["last_synced_at"] = utc_now_iso()
+            clean_meta["sync_event_id"] = event.event_id
+
+            try:
+                existing = collection.get(ids=[event.memory_id])
+                if existing["documents"]:
+                    existing_meta = existing["metadatas"][0] if existing.get("metadatas") else {}
+                    remote_updated = clean_meta.get("updated_at", event.updated_at)
+                    existing_updated = existing_meta.get("updated_at", "")
+
+                    if remote_updated <= existing_updated:
+                        return  # Remote is older, skip
+            except Exception:
+                pass  # No existing memory — will add below
+
+            collection.add(
+                documents=[event.content] if event.content else [""],
+                metadatas=[clean_meta],
+                ids=[event.memory_id],
+            )
+
+        except Exception as e:
+            logger.error("Failed to upsert memory %s from event %s: %s",
+                         event.memory_id, event.event_id, e)
+
+    async def _apply_delete_in_chroma(self, event: SyncEventModel, soft: bool = True) -> None:
+        """Apply a delete to local ChromaDB (soft by default)."""
+        try:
+            chroma_config = self.config["storage"]["chromadb"]
+            client = chromadb.PersistentClient(
+                path=chroma_config["path"],
+                settings=Settings(
+                    anonymized_telemetry=chroma_config.get("anonymized_telemetry", False),
+                    allow_reset=True,
+                ),
+            )
+
+            collection_name = f"{event.category}_memories"
+            try:
+                collection = client.get_collection(collection_name)
+            except ValueError:
+                return  # No local copy to delete
+
+            if soft:
+                try:
+                    existing = collection.get(ids=[event.memory_id])
+                    if not existing["documents"]:
+                        return
+                    meta = dict(existing["metadatas"][0]) if existing.get("metadatas") else {}
+                    meta["deleted_at"] = utc_now_iso()
+                    meta["deleted_by"] = event.origin_machine
+                    meta["sync_event_id"] = event.event_id
+                    collection.update(
+                        ids=[event.memory_id],
+                        metadatas=[sanitize_metadata(meta)],
+                    )
+                except Exception as e:
+                    logger.error("Failed to soft-delete memory %s: %s", event.memory_id, e)
+            else:
+                collection.delete(ids=[event.memory_id])
+
+        except Exception as e:
+            logger.error("Failed to apply delete for memory %s: %s", event.memory_id, e)
             import chromadb
             from chromadb.config import Settings
             
@@ -468,9 +1018,9 @@ app.add_middleware(
 )
 
 # Global variables (in production, use dependency injection)
-config = {}
-sync_service = None
-rules_sync_service = None
+config: Dict[str, Any] = {}
+sync_service: Optional[MemorySyncService] = None
+rules_sync_service: Optional[Any] = None
 connection_manager = ConnectionManager()
 security = HTTPBearer()
 
@@ -481,14 +1031,22 @@ def verify_token(credentials: HTTPAuthorizationCredentials = Security(security))
 
 @app.on_event("startup")
 async def startup_event():
-    """Initialize service on startup"""
+    """Initialize service on startup."""
     global config, sync_service, rules_sync_service
     
-    config_path = "/home/generic/haivemind-mcp-server/config/config.json"
+    try:
+        config_path = _resolve_config_path()
+    except FileNotFoundError as e:
+        logger.error(str(e))
+        raise
+    
     with open(config_path, 'r') as f:
         config = json.load(f)
     
     sync_service = MemorySyncService(config)
+    
+    # Start periodic P2P sync background task
+    asyncio.create_task(sync_service.run_periodic_sync())
     
     # Initialize rules sync service if enabled (disabled for basic operation)
     # if config.get('rules', {}).get('enable_haivemind_integration', True):
@@ -514,20 +1072,27 @@ async def root():
 @app.get("/api/status")
 async def get_status():
     """Get service status and known machines"""
+    if sync_service is None:
+        return {
+            "machine_id": "unknown",
+            "known_machines": [],
+            "vector_clock": {},
+            "connected_websockets": 0
+        }
     return {
-        "machine_id": sync_service.machine_id if sync_service else "unknown",
-        "known_machines": list(sync_service.known_machines) if sync_service else [],
-        "vector_clock": sync_service.vector_clock if sync_service else {},
+        "machine_id": sync_service.machine_id,
+        "known_machines": list(sync_service.known_machines),
+        "vector_clock": sync_service.vector_clock,
         "connected_websockets": len(connection_manager.active_connections)
     }
 
 @app.post("/api/sync")
 async def handle_sync(sync_request: SyncRequest, _: str = Depends(verify_token)):
     """Handle sync request from another machine"""
+    if sync_service is None:
+        raise HTTPException(status_code=500, detail="Sync service not initialized")
+    
     try:
-        if not sync_service:
-            raise HTTPException(status_code=500, detail="Sync service not initialized")
-        
         # Process incoming sync request
         await sync_service._process_sync_response({
             "memories": sync_request.memories,
@@ -558,18 +1123,69 @@ async def handle_sync(sync_request: SyncRequest, _: str = Depends(verify_token))
 @app.post("/api/trigger-sync")
 async def trigger_sync(_: str = Depends(verify_token)):
     """Manually trigger sync with all known machines"""
-    if not sync_service:
+    if sync_service is None:
         raise HTTPException(status_code=500, detail="Sync service not initialized")
     
     results = {}
     for machine in sync_service.known_machines:
         try:
-            success = await sync_service.sync_with_machine(machine)
+            success = await sync_service.sync_events_with_machine(machine)
             results[machine] = "success" if success else "failed"
         except Exception as e:
             results[machine] = f"error: {str(e)}"
     
     return {"sync_results": results}
+
+# ────────────── Event sync and status endpoints ──────────────
+
+@app.post("/api/sync/events")
+async def handle_event_sync(sync_request: EventSyncRequest, _: str = Depends(verify_token)) -> EventSyncResponse:
+    """Handle incoming P2P event sync from a peer."""
+    if sync_service is None:
+        raise HTTPException(status_code=500, detail="Sync service not initialized")
+    
+    accepted_ids: List[str] = []
+    duplicate_ids: List[str] = []
+    rejected_ids: List[str] = []
+    
+    for evt in sync_request.events:
+        outcome = await sync_service._apply_remote_event(evt)
+        if outcome == "accepted":
+            accepted_ids.append(evt.event_id)
+        elif outcome == "duplicate":
+            duplicate_ids.append(evt.event_id)
+        else:
+            rejected_ids.append(evt.event_id)
+    
+    pull_events = sync_service.offline_queue.get_events_for_peer(sync_request.machine_id) if sync_service.offline_queue else []
+    pull_models = [SyncEventModel(**e.to_serializable()) for e in pull_events]
+    
+    return EventSyncResponse(
+        status="success",
+        machine_id=sync_service.machine_id,
+        accepted_event_ids=accepted_ids,
+        duplicate_event_ids=duplicate_ids,
+        rejected_event_ids=rejected_ids,
+        events=pull_models,
+        vector_clock=dict(sync_service.vector_clock),
+        queue_status=sync_service.offline_queue.get_status() if sync_service.offline_queue else {},
+    )
+
+
+@app.get("/api/sync/status")
+async def get_sync_status():
+    """Return sync queue status and peer checkpoints."""
+    if sync_service is None:
+        raise HTTPException(status_code=500, detail="Sync service not initialized")
+    
+    return {
+        "machine_id": sync_service.machine_id,
+        "known_machines": list(sync_service.known_machines),
+        "vector_clock": sync_service.vector_clock,
+        "queue_status": sync_service.offline_queue.get_status() if sync_service.offline_queue else {},
+        "connected_websockets": len(connection_manager.active_connections),
+    }
+
 
 @app.websocket("/ws/{machine_id}")
 async def websocket_endpoint(websocket: WebSocket, machine_id: str):
@@ -597,10 +1213,13 @@ async def websocket_endpoint(websocket: WebSocket, machine_id: str):
         connection_manager.disconnect(machine_id)
 
 def main():
-    """Run the sync service"""
-    config_path = "/home/generic/haivemind-mcp-server/config/config.json"
+    """Run the sync service."""
+    try:
+        config_path = _resolve_config_path()
+    except FileNotFoundError as e:
+        print(str(e))
+        sys.exit(1)
     
-    # Load config
     with open(config_path, 'r') as f:
         server_config = json.load(f)
     
