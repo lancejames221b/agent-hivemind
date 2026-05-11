@@ -61,13 +61,13 @@ python3 src/sync_service.py
 
 ### Manual Sync Trigger
 ```bash
-curl -X POST http://localhost:8080/api/trigger-sync \
+curl -X POST http://localhost:8899/api/trigger-sync \
   -H "Authorization: Bearer your-api-token"
 ```
 
 ### Check Sync Status
 ```bash
-curl http://localhost:8080/api/sync/status \
+curl http://localhost:8899/api/sync/status \
   -H "Authorization: Bearer your-api-token"
 ```
 
@@ -76,7 +76,7 @@ Machines automatically discover each other via Tailscale hostname resolution.
 
 ## Security
 
-- All sync traffic uses HTTPS with bearer token authentication
+- All sync traffic is HTTP over Tailscale by default. Use HTTPS only when a TLS reverse proxy is configured, with bearer token authentication.
 - Confidentiality levels are enforced at the queue layer
 - No secrets are sent in event payloads
 
@@ -84,7 +84,7 @@ Machines automatically discover each other via Tailscale hostname resolution.
 
 View sync stats:
 ```bash
-curl http://localhost:8080/api/sync/status \
+curl http://localhost:8899/api/sync/status \
   -H "Authorization: Bearer your-api-token"
 ```
 
@@ -120,7 +120,7 @@ sqlite3 data/offline_sync_queue.db "SELECT * FROM sync_events LIMIT 10;"
 ### Backoff Management
 If a peer fails repeatedly, it enters backoff. To force retry:
 ```bash
-curl -X POST http://localhost:8080/api/trigger-sync \
+curl -X POST http://localhost:8899/api/trigger-sync \
   -H "Authorization: Bearer your-api-token"
 ```
 
