@@ -39,9 +39,10 @@ logger = logging.getLogger(__name__)
 
 # Import Confluence integration
 try:
-    from confluence_mcp_tools import ConfluenceMCPTools
+    from confluence_mcp_tools import ConfluenceMCPTools  # type: ignore[reportMissingImports]
     CONFLUENCE_AVAILABLE = True
 except ImportError:
+    ConfluenceMCPTools = None  # type: ignore[assignment]
     CONFLUENCE_AVAILABLE = False
     logger.warning("Confluence integration not available - missing dependencies")
 
@@ -55,17 +56,19 @@ except ImportError:
 
 # Import Interactive Help System
 try:
-    from interactive_help_mcp_tools import register_interactive_help_tools
+    from interactive_help_mcp_tools import register_interactive_help_tools  # type: ignore[reportMissingImports]
     INTERACTIVE_HELP_AVAILABLE = True
 except ImportError:
+    register_interactive_help_tools = None  # type: ignore[assignment]
     INTERACTIVE_HELP_AVAILABLE = False
     logger.warning("Interactive help system not available - missing dependencies")
 
 # Import Advanced Rules System
 try:
-    from advanced_rules_mcp_tools import AdvancedRulesMCPTools
+    from advanced_rules_mcp_tools import AdvancedRulesMCPTools  # type: ignore[reportMissingImports]
     ADVANCED_RULES_AVAILABLE = True
 except ImportError:
+    AdvancedRulesMCPTools = None  # type: ignore[assignment]
     ADVANCED_RULES_AVAILABLE = False
     logger.warning("Advanced rules system not available - missing dependencies")
 
@@ -90,12 +93,22 @@ except ImportError as e:
 # Import Memory Format System for token optimization
 try:
     from memory_format_system import get_format_system, FORMAT_VERSION, FORMAT_GUIDE_COMPACT
-    FORMAT_SYSTEM_AVAILABLE = True
+    FORMAT_SYSTEM_AVAILABLE = True  # type: ignore[assignment]
 except ImportError as e:
     FORMAT_SYSTEM_AVAILABLE = False
     FORMAT_VERSION = "v1"
     FORMAT_GUIDE_COMPACT = ""
+    def get_format_system(redis_client=None):  # type: ignore[misc,assignment]
+        return None
     logger.warning(f"Memory format system not available: {e}")
+
+# Import Advanced Execution MCP Tools
+try:
+    from advanced_execution_mcp_tools import (
+        AdvancedExecutionMCPTools as _AdvancedExecutionMCPTools,
+    )
+except ImportError:
+    _AdvancedExecutionMCPTools = None  # type: ignore[assignment]
 
 # Import Offline-First P2P Sync Queue (no network required)
 try:
@@ -2967,7 +2980,11 @@ class MemoryStorage:
                     
                     # Compare embeddings to find duplicates
                     import numpy as np
-                    from sklearn.metrics.pairwise import cosine_similarity
+                    try:
+                        from sklearn.metrics.pairwise import cosine_similarity  # type: ignore[reportMissingImports]
+                    except ImportError as _e:
+                        logger.warning(f"sklearn not available for duplicate detection: {_e}")
+                        continue
                     
                     embeddings = np.array(result['embeddings'])
                     similarities = cosine_similarity(embeddings)
@@ -4423,7 +4440,7 @@ class MemoryMCPServer:
                 # Advanced Playbook Execution Tools
                 elif name == "execute_playbook_advanced":
                     if not hasattr(self, 'advanced_execution_tools'):
-                        from advanced_execution_mcp_tools import AdvancedExecutionMCPTools
+                        AdvancedExecutionMCPTools = _AdvancedExecutionMCPTools or (_ for _ in ()).throw(ImportError("advanced_execution_mcp_tools not available"))
                         self.advanced_execution_tools = AdvancedExecutionMCPTools(
                             database=self.storage.db if hasattr(self.storage, 'db') else None,
                             haivemind_client=self.storage
@@ -4433,7 +4450,7 @@ class MemoryMCPServer:
                 
                 elif name == "control_execution":
                     if not hasattr(self, 'advanced_execution_tools'):
-                        from advanced_execution_mcp_tools import AdvancedExecutionMCPTools
+                        AdvancedExecutionMCPTools = _AdvancedExecutionMCPTools or (_ for _ in ()).throw(ImportError("advanced_execution_mcp_tools not available"))
                         self.advanced_execution_tools = AdvancedExecutionMCPTools(
                             database=self.storage.db if hasattr(self.storage, 'db') else None,
                             haivemind_client=self.storage
@@ -4443,7 +4460,7 @@ class MemoryMCPServer:
                 
                 elif name == "get_execution_status":
                     if not hasattr(self, 'advanced_execution_tools'):
-                        from advanced_execution_mcp_tools import AdvancedExecutionMCPTools
+                        AdvancedExecutionMCPTools = _AdvancedExecutionMCPTools or (_ for _ in ()).throw(ImportError("advanced_execution_mcp_tools not available"))
                         self.advanced_execution_tools = AdvancedExecutionMCPTools(
                             database=self.storage.db if hasattr(self.storage, 'db') else None,
                             haivemind_client=self.storage
@@ -4453,7 +4470,7 @@ class MemoryMCPServer:
                 
                 elif name == "list_active_executions":
                     if not hasattr(self, 'advanced_execution_tools'):
-                        from advanced_execution_mcp_tools import AdvancedExecutionMCPTools
+                        AdvancedExecutionMCPTools = _AdvancedExecutionMCPTools or (_ for _ in ()).throw(ImportError("advanced_execution_mcp_tools not available"))
                         self.advanced_execution_tools = AdvancedExecutionMCPTools(
                             database=self.storage.db if hasattr(self.storage, 'db') else None,
                             haivemind_client=self.storage
@@ -4463,7 +4480,7 @@ class MemoryMCPServer:
                 
                 elif name == "approve_execution_step":
                     if not hasattr(self, 'advanced_execution_tools'):
-                        from advanced_execution_mcp_tools import AdvancedExecutionMCPTools
+                        AdvancedExecutionMCPTools = _AdvancedExecutionMCPTools or (_ for _ in ()).throw(ImportError("advanced_execution_mcp_tools not available"))
                         self.advanced_execution_tools = AdvancedExecutionMCPTools(
                             database=self.storage.db if hasattr(self.storage, 'db') else None,
                             haivemind_client=self.storage
@@ -4473,7 +4490,7 @@ class MemoryMCPServer:
                 
                 elif name == "get_execution_logs":
                     if not hasattr(self, 'advanced_execution_tools'):
-                        from advanced_execution_mcp_tools import AdvancedExecutionMCPTools
+                        AdvancedExecutionMCPTools = _AdvancedExecutionMCPTools or (_ for _ in ()).throw(ImportError("advanced_execution_mcp_tools not available"))
                         self.advanced_execution_tools = AdvancedExecutionMCPTools(
                             database=self.storage.db if hasattr(self.storage, 'db') else None,
                             haivemind_client=self.storage
@@ -4483,7 +4500,7 @@ class MemoryMCPServer:
                 
                 elif name == "get_execution_metrics":
                     if not hasattr(self, 'advanced_execution_tools'):
-                        from advanced_execution_mcp_tools import AdvancedExecutionMCPTools
+                        AdvancedExecutionMCPTools = _AdvancedExecutionMCPTools or (_ for _ in ()).throw(ImportError("advanced_execution_mcp_tools not available"))
                         self.advanced_execution_tools = AdvancedExecutionMCPTools(
                             database=self.storage.db if hasattr(self.storage, 'db') else None,
                             haivemind_client=self.storage
@@ -4493,7 +4510,7 @@ class MemoryMCPServer:
                 
                 elif name == "validate_playbook_advanced":
                     if not hasattr(self, 'advanced_execution_tools'):
-                        from advanced_execution_mcp_tools import AdvancedExecutionMCPTools
+                        AdvancedExecutionMCPTools = _AdvancedExecutionMCPTools or (_ for _ in ()).throw(ImportError("advanced_execution_mcp_tools not available"))
                         self.advanced_execution_tools = AdvancedExecutionMCPTools(
                             database=self.storage.db if hasattr(self.storage, 'db') else None,
                             haivemind_client=self.storage

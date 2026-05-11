@@ -496,7 +496,8 @@ class MemorySyncService:
 
             if existing.get("documents"):
                 # Memory exists — compare (updated_at, event_id) lexicographically.
-                existing_meta = existing["metadatas"][0] if existing.get("metadatas") else {}
+                existing_metas = existing.get("metadatas") or []
+                existing_meta = dict(existing_metas[0]) if existing_metas else {}
                 remote_updated = clean_meta.get("updated_at", event.updated_at)
                 existing_updated = existing_meta.get("updated_at", "")
 
@@ -561,7 +562,8 @@ class MemorySyncService:
                     existing = collection.get(ids=[event.memory_id])
                     if not existing["documents"]:
                         return
-                    meta = dict(existing["metadatas"][0]) if existing.get("metadatas") else {}
+                    delete_metas = existing.get("metadatas") or []
+                    meta = dict(delete_metas[0]) if delete_metas else {}
                     meta["deleted_at"] = utc_now_iso()
                     meta["deleted_by"] = event.origin_machine
                     meta["sync_event_id"] = event.event_id
@@ -712,9 +714,9 @@ class MemorySyncService:
                         # Check if memory already exists (conflict resolution)
                         try:
                             existing = collection.get(ids=[memory_id])
-                            if existing['documents']:
+                            if existing['documents'] and existing.get('metadatas'):
                                 # Memory exists, check if we should update
-                                existing_meta = existing['metadatas'][0]
+                                existing_meta = existing['metadatas'][0]  # type: ignore[index]
                                 remote_meta = memory['metadata']
                                 
                                 # Sanitize remote metadata to ensure only primitive types
