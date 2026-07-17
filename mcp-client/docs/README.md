@@ -152,7 +152,7 @@ cursor-agent mcp call-tool haivemind record_incident '{
 ```json
 {
   "env": {
-    "HAIVEMIND_URL": "http://lance-dev:8900"
+    "HAIVEMIND_URL": "http://192.168.1.90:8900"
   }
 }
 ```

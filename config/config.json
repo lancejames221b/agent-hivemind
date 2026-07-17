@@ -426,7 +426,7 @@
       "use_nginx_proxy": true,
       "tailscale_serve": {
         "enabled": true,
-        "endpoint": "https://lance-dev.fin-snares.ts.net:8443",
+        "endpoint": "https://192.168.1.90:8443",
         "sse_path": "/sse"
       },
       "letsencrypt": {

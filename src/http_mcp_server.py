@@ -281,8 +281,8 @@ class HTTPMCPServer:
 def main():
     server = HTTPMCPServer()
     print("Starting HTTP MCP Server on port 8900...")
-    print("MCP endpoint: http://lance-dev:8900/mcp")
-    print("Health check: http://lance-dev:8900/health")
+    print("MCP endpoint: http://192.168.1.90:8900/mcp")
+    print("Health check: http://192.168.1.90:8900/health")
     server.run(port=8900)
 
 if __name__ == "__main__":

@@ -4,7 +4,7 @@
       "command": "npx",
       "args": [
         "@modelcontextprotocol/server-http",
-        "http://lance-dev:8899"
+        "http://192.168.1.90:8899"
       ],
       "env": {
         "HTTP_TIMEOUT": "30000"

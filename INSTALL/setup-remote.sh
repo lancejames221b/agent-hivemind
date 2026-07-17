@@ -20,8 +20,8 @@ echo
 echo "🔗 Testing connection to memory server..."
 
 # Try Tailscale hostname first
-if curl -s --connect-timeout 5 http://lance-dev:8899/api/status > /dev/null; then
-    ENDPOINT="http://lance-dev:8899"
+if curl -s --connect-timeout 5 http://192.168.1.90:8899/api/status > /dev/null; then
+    ENDPOINT="http://192.168.1.90:8899"
     echo "✅ Connected via Tailscale: lance-dev"
 # Try external IP as fallback  
 elif curl -s --connect-timeout 5 http://34.72.136.20:8899/api/status > /dev/null; then
