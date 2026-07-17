@@ -20,8 +20,10 @@ logger = logging.getLogger(__name__)
 
 class AuthManager:
     """Manages authentication and authorization for hAIveMind servers"""
-    
-    def __init__(self, config: Dict):
+
+    def __init__(self, config: Dict, config_path: str = None):
+        self._full_config = config  # Store full config for reloading
+        self._config_path = config_path  # Store config path for reloading
         self.config = config.get('security', {})
         self.enable_auth = self.config.get('enable_auth', True)
 
@@ -223,3 +225,42 @@ class AuthManager:
         except Exception as e:
             logger.error(f"🔐 Bcrypt hashing failed: {e}")
             return None
+
+    def reload_admin_hash(self, config_path: str = None) -> bool:
+        """
+        Reload admin password hash from config file.
+
+        This is useful after password reset to pick up the new hash
+        without restarting the server.
+
+        Args:
+            config_path: Path to config.json (uses stored path if not provided)
+
+        Returns:
+            True if reload successful, False otherwise
+        """
+        path = config_path or self._config_path
+        if not path:
+            logger.warning("🔐 No config path available for reload")
+            return False
+
+        try:
+            with open(path, 'r') as f:
+                config = json.load(f)
+
+            security_config = config.get('security', {})
+            new_hash = security_config.get('admin_password_hash')
+
+            if new_hash:
+                self.admin_password_hash = new_hash
+                self.config = security_config
+                self._full_config = config
+                logger.info("🔐 Admin password hash reloaded from config")
+                return True
+            else:
+                logger.warning("🔐 No admin_password_hash found in config")
+                return False
+
+        except Exception as e:
+            logger.error(f"🔐 Failed to reload admin hash: {e}")
+            return False

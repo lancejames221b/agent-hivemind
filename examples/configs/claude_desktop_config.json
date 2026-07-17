@@ -2,7 +2,7 @@
   "mcpServers": {
     "haivemind-local": {
       "command": "python",
-      "args": ["/home/lj/memory-mcp/src/memory_server.py"],
+      "args": ["/home/generic/memory-mcp/src/memory_server.py"],
       "env": {}
     },
     "haivemind-remote": {

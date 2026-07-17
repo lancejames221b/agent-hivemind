@@ -8,7 +8,7 @@
   },
   "storage": {
     "chromadb": {
-      "path": "/home/lj/memory-mcp/data/chroma",
+      "path": "/home/generic/dev/haivemind/haivemind-mcp-server/data/chroma",
       "embedding_model": "all-MiniLM-L6-v2",
       "anonymized_telemetry": false
     },
@@ -371,7 +371,8 @@
   "security": {
     "enable_auth": true,
     "admin_username": "admin",
-    "admin_password_hash": "$2b$12$bCKmip.8mMrj4YKS66lV1exuQomU.assUwSkqsf5L4qEs14XsqoH.",
+    "admin_password_hash": "$2b$12$u3EJFMrzE5ire3Ir8O6T4.7kpwDuYgtX2kLtEm29abSut.Z8SDdhK",
+    "_admin_password_note": "Default password is 'haivemind' - change after first login!",
     "jwt_secret": "${HAIVEMIND_JWT_SECRET:-change-this-secret-key}",
     "session_timeout_hours": 24,
     "api_tokens": {
@@ -393,7 +394,8 @@
       "127.0.0.1",
       "10.0.0.0/8",
       "172.16.0.0/12",
-      "192.168.0.0/16"
+      "192.168.0.0/16",
+      "100.0.0.0/8"
     ],
     "rate_limiting": {
       "enabled": true,
@@ -450,7 +452,39 @@
       "access_control": {
         "default_deny": true,
         "audit_all_access": true,
-        "confidentiality_levels": ["public", "normal", "confidential", "secret"]
+        "confidentiality_levels": [
+          "public",
+          "normal",
+          "confidential",
+          "secret"
+        ]
+      }
+    },
+    "oauth": {
+      "enabled": false,
+      "issuer": "${HAIVEMIND_OAUTH_ISSUER:-https://haivemind.local}",
+      "scopes_supported": [
+        "memory:read",
+        "memory:write",
+        "tools:execute",
+        "agents:read",
+        "agents:manage",
+        "admin"
+      ],
+      "access_token_lifetime": 3600,
+      "refresh_token_lifetime": 2592000,
+      "external_provider": {
+        "enabled": false,
+        "issuer": "${OAUTH_EXTERNAL_ISSUER}",
+        "jwks_uri": "${OAUTH_EXTERNAL_JWKS_URI}",
+        "audience": "${OAUTH_EXTERNAL_AUDIENCE}"
+      },
+      "internal": {
+        "secret_key": "${HAIVEMIND_OAUTH_SECRET:-}"
+      },
+      "clients": {
+        "allow_dynamic_registration": false,
+        "registered_clients": []
       }
     }
   },
@@ -465,7 +499,12 @@
       "enabled": true,
       "refresh_interval_seconds": 30,
       "max_active_directives": 10,
-      "priority_levels": ["low", "normal", "high", "urgent"]
+      "priority_levels": [
+        "low",
+        "normal",
+        "high",
+        "urgent"
+      ]
     },
     "api": {
       "enabled": true,

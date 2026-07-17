@@ -5,7 +5,7 @@ Test script to verify hAIveMind setup is ready for Claude Code integration
 
 import sys
 import os
-sys.path.append('/home/lj/memory-mcp/src')
+sys.path.append('/home/generic/memory-mcp/src')
 
 def test_imports():
     """Test that all required modules can be imported"""
@@ -22,7 +22,7 @@ def test_imports():
 
 def test_config():
     """Test that configuration file is accessible"""
-    config_path = "/home/lj/memory-mcp/config/config.json"
+    config_path = "/home/generic/memory-mcp/config/config.json"
     if os.path.exists(config_path):
         print("✅ Configuration file found")
         return True
@@ -48,7 +48,7 @@ def test_chromadb():
         import chromadb
         from pathlib import Path
         
-        chroma_path = Path("/home/lj/memory-mcp/data/chroma")
+        chroma_path = Path("/home/generic/memory-mcp/data/chroma")
         chroma_path.mkdir(parents=True, exist_ok=True)
         
         client = chromadb.PersistentClient(

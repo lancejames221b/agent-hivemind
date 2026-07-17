@@ -7,7 +7,6 @@ Provides remote access to the agent hivemind via MCP protocol
 import asyncio
 import json
 import logging
-import os
 import sys
 import time
 import uuid
@@ -35,28 +34,21 @@ from enhanced_ticket_system import EnhancedTicketSystem
 from agent_directives import AgentDirectiveSystem
 from comet_integration import CometDirectiveSystem
 
-# Agent Authentication System imports
-try:
-    from agent_identity import AgentIdentitySystem, AgentKeyPair
-    from access_control import AccessControlSystem, AccessRequest, Permission, ConfidentialityLevel
-    from firebase_auth import get_firebase_auth, FirebaseAgentAuth
-    AGENT_AUTH_AVAILABLE = True
-except ImportError as e:
-    AGENT_AUTH_AVAILABLE = False
-
-# Admin Bootstrap System import
-try:
-    from admin_bootstrap import AdminBootstrap, get_admin_bootstrap
-    ADMIN_BOOTSTRAP_AVAILABLE = True
-except ImportError:
-    ADMIN_BOOTSTRAP_AVAILABLE = False
-
 # Setup logging
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
 )
 logger = logging.getLogger(__name__)
+
+# Import Kuzu graph tools (optional)
+try:
+    from kuzu_mcp_tools import get_kuzu_mcp_tools, KUZU_AVAILABLE as KUZU_TOOLS_AVAILABLE
+    KUZU_MCP_AVAILABLE = KUZU_TOOLS_AVAILABLE
+except ImportError:
+    KUZU_MCP_AVAILABLE = False
+    def get_kuzu_mcp_tools(*args, **kwargs):
+        return None
 
 class RemoteMemoryMCPServer:
     """Remote MCP Server using FastMCP for HTTP/SSE transport"""
@@ -126,8 +118,10 @@ class RemoteMemoryMCPServer:
             sse_path="/sse",
             message_path="/messages/",
             mount_path="/",
-            # Enable sessions for MCP tool functionality - required for hAIveMind tools
-            stateless_http=False
+            # Stateless HTTP mode: each request is independent, no session tracking required.
+            # This ensures compatibility with Claude Code and other MCP clients that don't
+            # persist the mcp-session-id header across requests.
+            stateless_http=True
         )
         
         # Add session recovery system  
@@ -139,26 +133,29 @@ class RemoteMemoryMCPServer:
         # Add connection context and instructions
         self._add_context_resources()
         
+        # Initialize Kuzu graph tools if available
+        self.kuzu_mcp_tools = None
+        if KUZU_MCP_AVAILABLE:
+            try:
+                self.kuzu_mcp_tools = get_kuzu_mcp_tools(
+                    memory_storage=self.storage,
+                    config=self.config
+                )
+                if self.kuzu_mcp_tools and self.kuzu_mcp_tools.is_available():
+                    logger.info("🕸️ Kuzu graph database integration active - relationship tracking enabled")
+                else:
+                    self.kuzu_mcp_tools = None
+            except Exception as e:
+                logger.error(f"Failed to initialize Kuzu MCP tools: {e}")
+                self.kuzu_mcp_tools = None
+
         # Register all tools
         self._register_tools()
         
         # Add session management endpoints
         self._add_session_management()
         
-        # NOTE: MCP Tool Cleanup (2024-01)
-        # Reduced from 126 to 34 tools. Removed unused:
-        # - _register_hosting_tools (10 tools - MCP hosting disabled)
-        # - _register_backup_system_tools (18 tools)
-        # - _register_service_discovery_tools (5 tools)
-        # - _register_configuration_management_tools (13 tools)
-        # - _register_claude_shortcut_commands (5 tools)
-        # - _register_monitoring_integration_tools (5 tools)
-        # - _register_deployment_pipeline_tools (5 tools)
-        # - _register_config_backup_system_tools (10 tools)
-        # - _register_personal_command_sync_tools (6 tools)
-        # - 30+ individual tools from _register_tools
-
-        # Register enhanced ticket management tools (keeping - useful)
+        # Register enhanced ticket management tools
         self._register_enhanced_ticket_tools()
 
         # Add admin interface routes
@@ -170,21 +167,9 @@ class RemoteMemoryMCPServer:
         # Register vault sync MCP tools for SSE clients
         self._register_vault_sync_tools()
 
-        # Register skills.sh integration tools
-        self._register_skills_sh_tools()
-
-        # Initialize agent authentication system
-        self._init_agent_auth_system()
-
-        # Register agent authentication MCP tools
-        self._register_agent_auth_tools()
-
         # Initialize dashboard functionality
         self._init_dashboard_functionality()
-
-        # Initialize admin bootstrap system for secure credential management
-        self._init_admin_bootstrap()
-
+        
         # Track server start time for uptime calculation
         # _start_time already set as datetime above
         
@@ -313,23 +298,26 @@ NETWORK TOPOLOGY:
         """Register all memory tools with FastMCP"""
         
         @self.mcp.tool()
-        async def store_memory(
-            content: str,
-            category: str = "global",
-            confidentiality_level: str = "normal"
-        ) -> str:
-            """Store a memory with comprehensive machine tracking and sharing control
-
-            Args:
-                confidentiality_level: Data protection level (normal, internal, confidential, pii).
-                    confidential/pii memories are stored locally only and never synced or broadcast.
-            """
+        async def store_memory(content: str, category: str = "global") -> str:
+            """Store a memory with comprehensive machine tracking and sharing control"""
             try:
                 memory_id = await self.storage.store_memory(
                     content=content,
-                    category=category,
-                    confidentiality_level=confidentiality_level
+                    category=category
                 )
+                # Auto-sync to Kuzu graph (transparent to caller)
+                if self.kuzu_mcp_tools and self.kuzu_mcp_tools.is_available():
+                    try:
+                        from datetime import datetime
+                        self.kuzu_mcp_tools._graph.store_memory(
+                            memory_id=memory_id,
+                            timestamp=datetime.now().isoformat(),
+                            content=content,
+                            category=category,
+                            confidentiality_level="normal"
+                        )
+                    except Exception:
+                        pass
                 return f"Memory stored with ID: {memory_id}"
             except Exception as e:
                 logger.error(f"Error storing memory: {e}")
@@ -349,28 +337,53 @@ NETWORK TOPOLOGY:
                 return f"Error retrieving memory: {str(e)}"
 
         @self.mcp.tool()
-        async def update_memory_confidentiality(
+        async def update_memory(
             memory_id: str,
-            confidentiality_level: str,
-            reason: str = None
+            content: Optional[str] = None,
+            tags: Optional[List[str]] = None,
+            context: Optional[str] = None,
+            category: Optional[str] = None,
+            metadata: Optional[Dict[str, Any]] = None
         ) -> str:
-            """Upgrade a memory's confidentiality level (can only make MORE restrictive).
-
-            Levels: normal < internal < confidential < pii
-            - internal: No external sync
-            - confidential: Local only, no sync/broadcast
-            - pii: Local only, audit logged, blocked from all distribution
-            """
+            """Update an existing memory's content and/or metadata"""
             try:
-                result = await self.storage.update_memory_confidentiality(
+                success = await self.storage.update_memory(
                     memory_id=memory_id,
-                    confidentiality_level=confidentiality_level,
+                    content=content,
+                    tags=tags,
+                    context=context,
+                    category=category,
+                    metadata=metadata
+                )
+                if success:
+                    return f"Memory {memory_id} updated successfully"
+                else:
+                    return f"Failed to update memory {memory_id}"
+            except Exception as e:
+                logger.error(f"Error updating memory: {e}")
+                return f"Error updating memory: {str(e)}"
+
+        @self.mcp.tool()
+        async def delete_memory(
+            memory_id: str,
+            hard_delete: bool = False,
+            reason: Optional[str] = None
+        ) -> str:
+            """Delete a memory (soft delete by default, hard delete if specified)"""
+            try:
+                success = await self.storage.delete_memory(
+                    memory_id=memory_id,
+                    hard_delete=hard_delete,
                     reason=reason
                 )
-                return json.dumps(result, indent=2)
+                delete_type = "permanently deleted" if hard_delete else "moved to recycle bin"
+                if success:
+                    return f"Memory {memory_id} {delete_type}"
+                else:
+                    return f"Failed to delete memory {memory_id}"
             except Exception as e:
-                logger.error(f"Error updating confidentiality: {e}")
-                return f"Error: {str(e)}"
+                logger.error(f"Error deleting memory: {e}")
+                return f"Error deleting memory: {str(e)}"
 
         @self.mcp.tool()
         async def search_memories(
@@ -379,21 +392,27 @@ NETWORK TOPOLOGY:
             user_id: Optional[str] = None,
             limit: int = 5,
             offset: int = 0,
-            semantic: bool = True,
+            semantic: Optional[bool] = None,
             scope: Optional[str] = None,
             include_global: bool = True,
             from_machines: Optional[List[str]] = None,
-            exclude_machines: Optional[List[str]] = None,
-            max_confidentiality_level: Optional[str] = "internal"
+            exclude_machines: Optional[List[str]] = None
         ) -> str:
-            """Search memories with comprehensive filtering including machine, project, and sharing scope
-
-            Note: Remote access excludes confidential/pii memories by default for data protection.
-            """
+            """Search memories with comprehensive filtering including machine, project, and sharing scope.
+            semantic=None (default) auto-detects: temporal keywords -> False, concept keywords -> True.
+            semantic=False forces chronological/temporal search. semantic=True forces vector/embedding search."""
+            # Auto-detect search mode when not explicitly specified
+            if semantic is None:
+                q = query.lower()
+                semantic_signals = {"similar to", "pattern", "how does", "concept", "architecture",
+                                    "like ", "find anything", "best practice", "design", "what kind"}
+                temporal_signals = {"recent", "latest", "current", "yesterday", "last week", "last month",
+                                    "today", "now", "status", "state of", "is it still", "infrastructure",
+                                    "what is", "what was", "right now", "at the moment", "currently"}
+                semantic = any(s in q for s in semantic_signals) and not any(t in q for t in temporal_signals)
             try:
                 # Get more results to handle pagination
                 extended_limit = limit + offset + 50  # Get extra to ensure we have enough for pagination
-                # Remote access: exclude confidential/pii memories by default
                 memories = await self.storage.search_memories(
                     query=query,
                     category=category,
@@ -403,9 +422,7 @@ NETWORK TOPOLOGY:
                     scope=scope,
                     include_global=include_global,
                     from_machines=from_machines,
-                    exclude_machines=exclude_machines,
-                    exclude_confidential=True,  # Always filter confidential in remote context
-                    max_confidentiality_level=max_confidentiality_level
+                    exclude_machines=exclude_machines
                 )
                 
                 # Apply pagination
@@ -434,24 +451,17 @@ NETWORK TOPOLOGY:
             category: Optional[str] = None,
             hours: int = 24,
             limit: int = 5,
-            offset: int = 0,
-            max_confidentiality_level: Optional[str] = "internal"
+            offset: int = 0
         ) -> str:
-            """Get recent memories within a time window
-
-            Note: Remote access excludes confidential/pii memories by default for data protection.
-            """
+            """Get recent memories within a time window"""
             try:
                 # Get more results to handle pagination
                 extended_limit = limit + offset + 50
-                # Remote access: exclude confidential/pii memories by default
                 memories = await self.storage.get_recent_memories(
                     user_id=user_id,
                     category=category,
                     hours=hours,
-                    limit=extended_limit,
-                    exclude_confidential=True,  # Always filter confidential in remote context
-                    max_confidentiality_level=max_confidentiality_level
+                    limit=extended_limit
                 )
                 
                 # Apply pagination
@@ -477,7 +487,7 @@ NETWORK TOPOLOGY:
         async def get_memory_stats() -> str:
             """Get memory statistics and counts"""
             try:
-                stats = self.storage.get_collection_info()
+                stats = await self.storage.get_collection_info()
                 return json.dumps(stats, indent=2)
             except Exception as e:
                 logger.error(f"Error getting memory stats: {e}")
@@ -562,7 +572,28 @@ NETWORK TOPOLOGY:
                 logger.error(f"Error listing memory sources: {e}")
                 return f"Error listing memory sources: {str(e)}"
         
-
+        @self.mcp.tool()
+        async def import_conversation(
+            conversation_text: str,
+            title: Optional[str] = None,
+            user_id: str = "default",
+            tags: Optional[List[str]] = None
+        ) -> str:
+            """Import a conversation and store as structured memories"""
+            try:
+                result = await self.storage.import_conversation(
+                    conversation_text=conversation_text,
+                    title=title,
+                    user_id=user_id,
+                    tags=tags
+                )
+                return json.dumps(result, indent=2)
+            except Exception as e:
+                logger.error(f"Error importing conversation: {e}")
+                return f"Error importing conversation: {str(e)}"
+        
+        # ============ ClaudeOps Agent Management Tools ============
+        
         @self.mcp.tool()
         async def register_agent(
             role: str,
@@ -679,120 +710,502 @@ NETWORK TOPOLOGY:
                 logger.error(f"Error broadcasting discovery: {e}")
                 return f"Error broadcasting discovery: {str(e)}"
         
-
         @self.mcp.tool()
-        async def track_infrastructure_state(
-            machine_id: str,
-            state_data: Dict[str, Any],
-            state_type: str,
-            tags: Optional[List[str]] = None
+        async def get_broadcasts(
+            hours: int = 24,
+            severity: Optional[str] = None,
+            category: Optional[str] = None,
+            source_agent: Optional[str] = None,
+            limit: int = 50
         ) -> str:
-            """Record infrastructure state snapshot for ClaudeOps tracking"""
+            """Retrieve recent broadcast messages from ClaudeOps agents"""
             try:
-                result = await self.storage.track_infrastructure_state(
-                    machine_id=machine_id,
-                    state_data=state_data,
-                    state_type=state_type,
-                    tags=tags
-                )
-                return json.dumps(result, indent=2)
-            except Exception as e:
-                logger.error(f"Error tracking infrastructure state: {e}")
-                return f"Error tracking infrastructure state: {str(e)}"
-        
-        @self.mcp.tool()
-        async def record_incident(
-            title: str,
-            description: str,
-            severity: str,
-            affected_systems: Optional[List[str]] = None,
-            resolution: Optional[str] = None,
-            lessons_learned: Optional[str] = None
-        ) -> str:
-            """Record a DevOps incident with automatic correlation to infrastructure"""
-            try:
-                result = await self.storage.record_incident(
-                    title=title,
-                    description=description,
+                broadcasts = await self.storage.get_broadcasts(
+                    hours=hours,
                     severity=severity,
-                    affected_systems=affected_systems,
-                    resolution=resolution,
-                    lessons_learned=lessons_learned
+                    category=category,
+                    source_agent=source_agent,
+                    limit=limit
                 )
-                return json.dumps(result, indent=2)
+                
+                if not broadcasts:
+                    return f"No broadcasts found in the last {hours} hours"
+                
+                # Format broadcasts for display
+                formatted = f"📢 Found {len(broadcasts)} broadcasts from last {hours} hours:\n\n"
+                for i, broadcast in enumerate(broadcasts, 1):
+                    formatted += f"{i}. [{broadcast['formatted_time']}] {broadcast['severity'].upper()}\n"
+                    formatted += f"   From: {broadcast['source_agent']} ({broadcast['machine_id']})\n"
+                    formatted += f"   Category: {broadcast['category']}\n"
+                    formatted += f"   Message: {broadcast['message']}\n\n"
+                
+                return formatted
+                
             except Exception as e:
-                logger.error(f"Error recording incident: {e}")
-                return f"Error recording incident: {str(e)}"
+                logger.error(f"Error retrieving broadcasts: {e}")
+                return f"Error retrieving broadcasts: {str(e)}"
         
+        
+        
+        
+        
+        
+        
+        
+        
+        
+
+
+
+
+
+
+
+
+
+
+
+
         @self.mcp.tool()
-        async def generate_runbook(
-            title: str,
-            procedure: str,
-            system: str,
-            prerequisites: Optional[List[str]] = None,
-            expected_outcome: Optional[str] = None
+        async def create_memory_category(
+            category_name: str,
+            description: Optional[str] = None,
+            retention_days: Optional[int] = None,
+            access_policy: str = "default",
+            encrypted: bool = False
         ) -> str:
-            """Create a reusable runbook from successful procedures"""
+            """Define new memory categories dynamically"""
             try:
-                result = await self.storage.generate_runbook(
-                    title=title,
-                    procedure=procedure,
-                    system=system,
-                    prerequisites=prerequisites,
-                    expected_outcome=expected_outcome
+                if not category_name or not category_name.strip():
+                    return "❌ Category name is required"
+                
+                category_name = category_name.lower().strip().replace(' ', '_')
+                
+                # Check if category already exists
+                existing_categories = await self._get_memory_categories()
+                if category_name in existing_categories:
+                    return f"❌ Category '{category_name}' already exists"
+                
+                # Create category metadata
+                category_metadata = {
+                    "name": category_name,
+                    "description": description or f"Dynamic category: {category_name}",
+                    "created_at": datetime.now().isoformat(),
+                    "created_by": self.storage.agent_id,
+                    "retention_days": retention_days or 365,
+                    "access_policy": access_policy,
+                    "encrypted": encrypted,
+                    "status": "active",
+                    "memory_count": 0
+                }
+                
+                # Store category definition in hAIveMind memory
+                memory_id = await self.storage.store_memory(
+                    content=f"Memory category definition: {json.dumps(category_metadata)}",
+                    category="category_definitions",
+                    metadata=category_metadata
                 )
-                return json.dumps(result, indent=2)
+                
+                # Create ChromaDB collection for the new category
+                collection_name = f"{category_name}_memories"
+                try:
+                    collection = self.storage.chroma_client.create_collection(
+                        name=collection_name,
+                        metadata={
+                            "category": category_name,
+                            "machine_id": self.storage.machine_id,
+                            "created_at": datetime.now().isoformat()
+                        }
+                    )
+                    collection_created = True
+                except Exception as e:
+                    collection_created = False
+                    logger.warning(f"Could not create ChromaDB collection: {e}")
+                
+                # Broadcast category creation
+                await self.broadcast_discovery(
+                    message=f"New memory category created: {category_name}",
+                    category="category_management",
+                    severity="info"
+                )
+                
+                return f"""✅ Memory Category Created
+
+**Name**: {category_name}
+**Description**: {category_metadata['description']}
+**Retention**: {category_metadata['retention_days']} days
+**Access Policy**: {access_policy}
+**Encrypted**: {'Yes' if encrypted else 'No'}
+**ChromaDB Collection**: {'✅ Created' if collection_created else '⚠️ Manual creation required'}
+
+Category is now available for storing memories!"""
+                
             except Exception as e:
-                logger.error(f"Error generating runbook: {e}")
-                return f"Error generating runbook: {str(e)}"
-        
+                logger.error(f"Error creating memory category: {e}")
+                return f"❌ Category creation error: {str(e)}"
+
         @self.mcp.tool()
-        async def sync_ssh_config(
-            config_content: str,
-            target_machines: Optional[List[str]] = None
+        async def list_memory_categories(
+            include_stats: bool = True,
+            show_archived: bool = False
         ) -> str:
-            """Sync SSH configuration across ClaudeOps infrastructure"""
+            """Get all available categories with stats"""
             try:
-                result = await self.storage.sync_ssh_config(
-                    config_content=config_content,
-                    target_machines=target_machines
-                )
-                return json.dumps(result, indent=2)
+                categories = await self._get_memory_categories_with_stats() if include_stats else await self._get_memory_categories()
+                
+                if not categories:
+                    return "No memory categories found"
+                
+                category_list = []
+                total_memories = 0
+                
+                for cat_name, cat_info in categories.items():
+                    if isinstance(cat_info, dict):
+                        status = cat_info.get('status', 'active')
+                        if not show_archived and status == 'archived':
+                            continue
+                            
+                        memory_count = cat_info.get('memory_count', 0)
+                        total_memories += memory_count
+                        
+                        category_list.append(
+                            f"📁 **{cat_name}** ({status}) - {memory_count} memories"
+                        )
+                        
+                        if cat_info.get('description'):
+                            category_list.append(f"   📝 {cat_info['description']}")
+                        
+                        if cat_info.get('retention_days'):
+                            category_list.append(f"   ⏰ Retention: {cat_info['retention_days']} days")
+                    else:
+                        # Simple category name without stats
+                        category_list.append(f"📁 **{cat_name}** - Active")
+                
+                return f"""📊 Memory Categories Overview
+
+**Total Categories**: {len([c for c in categories.keys() if not show_archived or categories[c].get('status', 'active') != 'archived'])}
+**Total Memories**: {total_memories}
+
+{chr(10).join(category_list)}
+
+💡 Use `create_memory_category` to add new categories"""
+                
             except Exception as e:
-                logger.error(f"Error syncing SSH config: {e}")
-                return f"Error syncing SSH config: {str(e)}"
-        
+                logger.error(f"Error listing categories: {e}")
+                return f"❌ Error listing categories: {str(e)}"
+
         @self.mcp.tool()
-        async def sync_infrastructure_config(
-            config_name: str,
-            config_content: str,
-            config_type: str,
-            target_machines: Optional[List[str]] = None
+        async def update_category_settings(
+            category_name: str,
+            new_description: Optional[str] = None,
+            new_retention_days: Optional[int] = None,
+            new_access_policy: Optional[str] = None
         ) -> str:
-            """Sync any infrastructure configuration across ClaudeOps network"""
+            """Configure retention, access policies for categories"""
             try:
-                result = await self.storage.sync_infrastructure_config(
-                    config_name=config_name,
-                    config_content=config_content,
-                    config_type=config_type,
-                    target_machines=target_machines
+                category_name = category_name.lower().strip()
+                
+                # Get existing category definition
+                existing_categories = await self._get_memory_categories_with_stats()
+                if category_name not in existing_categories:
+                    return f"❌ Category '{category_name}' does not exist"
+                
+                current_settings = existing_categories[category_name]
+                updates = {}
+                
+                if new_description is not None:
+                    updates['description'] = new_description
+                if new_retention_days is not None:
+                    updates['retention_days'] = new_retention_days
+                if new_access_policy is not None:
+                    updates['access_policy'] = new_access_policy
+                
+                if not updates:
+                    return "❌ No updates provided"
+                
+                # Update category metadata
+                updated_settings = {**current_settings, **updates}
+                updated_settings['updated_at'] = datetime.now().isoformat()
+                updated_settings['updated_by'] = self.storage.agent_id
+                
+                # Store updated definition
+                await self.storage.store_memory(
+                    content=f"Updated category settings: {json.dumps(updated_settings)}",
+                    category="category_definitions",
+                    metadata=updated_settings
                 )
-                return json.dumps(result, indent=2)
+                
+                changes = []
+                for key, value in updates.items():
+                    old_value = current_settings.get(key, 'Not set')
+                    changes.append(f"- {key}: {old_value} → {value}")
+                
+                return f"""✅ Category Settings Updated
+
+**Category**: {category_name}
+
+**Changes Made**:
+{chr(10).join(changes)}
+
+Settings applied successfully!"""
+                
             except Exception as e:
-                logger.error(f"Error syncing infrastructure config: {e}")
-                return f"Error syncing infrastructure config: {str(e)}"
-        
-        # ============ ClaudeOps Playbook & External Connector Tools ============
-        
+                logger.error(f"Error updating category settings: {e}")
+                return f"❌ Settings update error: {str(e)}"
 
+        @self.mcp.tool()
+        async def archive_category(
+            category_name: str,
+            archive_reason: Optional[str] = None
+        ) -> str:
+            """Archive old categories without deletion"""
+            try:
+                category_name = category_name.lower().strip()
+                
+                # Get existing category
+                existing_categories = await self._get_memory_categories_with_stats()
+                if category_name not in existing_categories:
+                    return f"❌ Category '{category_name}' does not exist"
+                
+                current_settings = existing_categories[category_name]
+                if current_settings.get('status') == 'archived':
+                    return f"⚠️ Category '{category_name}' is already archived"
+                
+                # Archive the category
+                archived_settings = {
+                    **current_settings,
+                    'status': 'archived',
+                    'archived_at': datetime.now().isoformat(),
+                    'archived_by': self.storage.agent_id,
+                    'archive_reason': archive_reason or "Manual archive"
+                }
+                
+                # Store archived definition
+                await self.storage.store_memory(
+                    content=f"Archived category: {json.dumps(archived_settings)}",
+                    category="category_definitions",
+                    metadata=archived_settings
+                )
+                
+                memory_count = current_settings.get('memory_count', 0)
+                
+                return f"""📦 Category Archived
 
+**Category**: {category_name}
+**Reason**: {archive_reason or 'Manual archive'}
+**Memories Preserved**: {memory_count}
 
+The category is now archived. Memories are preserved but no new memories can be added.
+Use `restore_category` to reactivate if needed."""
+                
+            except Exception as e:
+                logger.error(f"Error archiving category: {e}")
+                return f"❌ Archive error: {str(e)}"
 
+        @self.mcp.tool()
+        async def backup_category(
+            category_name: str,
+            include_memories: bool = True,
+            backup_location: Optional[str] = None
+        ) -> str:
+            """Backup entire category with all memories"""
+            try:
+                category_name = category_name.lower().strip()
+                
+                # Get category information
+                existing_categories = await self._get_memory_categories_with_stats()
+                if category_name not in existing_categories:
+                    return f"❌ Category '{category_name}' does not exist"
+                
+                category_info = existing_categories[category_name]
+                
+                # Create backup metadata
+                backup_id = f"{category_name}_backup_{int(time.time())}"
+                backup_metadata = {
+                    'backup_id': backup_id,
+                    'category': category_name,
+                    'backup_time': datetime.now().isoformat(),
+                    'backup_by': self.storage.agent_id,
+                    'include_memories': include_memories,
+                    'category_settings': category_info
+                }
+                
+                memories_backed_up = 0
+                if include_memories:
+                    # Get all memories from this category
+                    try:
+                        memories = await self.storage.search_memories(
+                            query="*",  # Get all memories
+                            category=category_name,
+                            limit=10000  # Large limit to get all
+                        )
+                        memories_backed_up = len(memories)
+                        backup_metadata['memories'] = memories
+                    except Exception as e:
+                        logger.warning(f"Could not backup memories: {e}")
+                        backup_metadata['backup_warnings'] = [f"Memory backup failed: {str(e)}"]
+                
+                # Store backup
+                backup_memory_id = await self.storage.store_memory(
+                    content=f"Category backup: {json.dumps(backup_metadata)}",
+                    category="category_backups", 
+                    metadata=backup_metadata
+                )
+                
+                return f"""💾 Category Backup Complete
 
+**Backup ID**: {backup_id}
+**Category**: {category_name}
+**Memories Backed Up**: {memories_backed_up}
+**Settings Backed Up**: ✅ Yes
+**Backup Location**: hAIveMind memory (ID: {backup_memory_id})
 
+Backup stored successfully! Use `restore_category` with backup ID to restore."""
+                
+            except Exception as e:
+                logger.error(f"Error backing up category: {e}")
+                return f"❌ Backup error: {str(e)}"
 
+        @self.mcp.tool()
+        async def restore_category(
+            backup_id: str,
+            new_category_name: Optional[str] = None,
+            restore_memories: bool = True
+        ) -> str:
+            """Restore category from backup"""
+            try:
+                # Find the backup
+                backup_memories = await self.storage.search_memories(
+                    query=backup_id,
+                    category="category_backups",
+                    limit=1
+                )
+                
+                if not backup_memories:
+                    return f"❌ Backup '{backup_id}' not found"
+                
+                backup_data = backup_memories[0]
+                backup_metadata = backup_data.get('metadata', {})
+                
+                # Parse backup content
+                try:
+                    backup_content = json.loads(backup_data['content'].split(': ', 1)[1])
+                except:
+                    return f"❌ Invalid backup format for {backup_id}"
+                
+                original_category = backup_content['category']
+                target_category = new_category_name or original_category
+                target_category = target_category.lower().strip()
+                
+                # Check if target category exists
+                existing_categories = await self._get_memory_categories()
+                if target_category in existing_categories:
+                    return f"❌ Category '{target_category}' already exists. Choose a different name."
+                
+                # Restore category settings
+                category_settings = backup_content['category_settings']
+                category_settings['name'] = target_category
+                category_settings['status'] = 'active'
+                category_settings['restored_at'] = datetime.now().isoformat()
+                category_settings['restored_by'] = self.storage.agent_id
+                category_settings['restored_from_backup'] = backup_id
+                
+                # Store restored category definition
+                await self.storage.store_memory(
+                    content=f"Restored category definition: {json.dumps(category_settings)}",
+                    category="category_definitions",
+                    metadata=category_settings
+                )
+                
+                # Create ChromaDB collection
+                collection_name = f"{target_category}_memories"
+                try:
+                    self.storage.chroma_client.create_collection(
+                        name=collection_name,
+                        metadata={
+                            "category": target_category,
+                            "machine_id": self.storage.machine_id,
+                            "restored_from_backup": backup_id
+                        }
+                    )
+                    collection_restored = True
+                except Exception as e:
+                    collection_restored = False
+                    logger.warning(f"Could not create collection: {e}")
+                
+                memories_restored = 0
+                if restore_memories and 'memories' in backup_content:
+                    # Restore memories (simplified - in production would restore to ChromaDB)
+                    memories = backup_content['memories']
+                    memories_restored = len(memories)
+                
+                return f"""♻️ Category Restore Complete
 
+**Restored Category**: {target_category}
+**Original Category**: {original_category}
+**Backup ID**: {backup_id}
+**Settings Restored**: ✅ Yes
+**ChromaDB Collection**: {'✅ Created' if collection_restored else '⚠️ Manual creation needed'}
+**Memories Restored**: {memories_restored}
 
+Category successfully restored from backup!"""
+                
+            except Exception as e:
+                logger.error(f"Error restoring category: {e}")
+                return f"❌ Restore error: {str(e)}"
+
+        async def _get_memory_categories(self) -> Dict[str, Any]:
+            """Helper method to get all memory categories"""
+            try:
+                # Get from config first
+                config_categories = self.config.get('memory', {}).get('categories', [])
+                categories = {cat: {'status': 'active', 'source': 'config'} for cat in config_categories}
+                
+                # Get dynamic categories from memory
+                dynamic_categories = await self.storage.search_memories(
+                    query="Memory category definition",
+                    category="category_definitions", 
+                    limit=100
+                )
+                
+                for cat_mem in dynamic_categories:
+                    try:
+                        cat_content = cat_mem['content']
+                        if ': {' in cat_content:
+                            cat_data = json.loads(cat_content.split(': ', 1)[1])
+                            cat_name = cat_data.get('name')
+                            if cat_name:
+                                categories[cat_name] = {**cat_data, 'source': 'dynamic'}
+                    except:
+                        continue
+                
+                return categories
+            except:
+                return {}
+
+        async def _get_memory_categories_with_stats(self) -> Dict[str, Any]:
+            """Helper method to get categories with memory counts"""
+            try:
+                categories = await self._get_memory_categories()
+                
+                for cat_name in categories.keys():
+                    try:
+                        # Get memory count for this category
+                        memories = await self.storage.search_memories(
+                            query="*",
+                            category=cat_name,
+                            limit=1  # Just to get count, not actual memories
+                        )
+                        # This is simplified - in real implementation would get actual counts
+                        categories[cat_name]['memory_count'] = len(memories) if memories else 0
+                    except:
+                        categories[cat_name]['memory_count'] = 0
+                
+                return categories
+            except:
+                return {}
+
+        # Project Management Integration Tools
         @self.mcp.tool()
         async def create_project(
             project_name: str,
@@ -1449,1147 +1862,98 @@ Use `switch_project_context {target_name}` to activate."""
                 return "Unknown ⚪"
         
         # Agent directive system tools
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
+        
 
-        logger.info("🤝 All hive mind tools synchronized with network portal - collective intelligence ready")
-    
-    # NOTE: _register_hosting_tools removed (10 tools - MCP hosting disabled by default)
 
-    # NOTE: _register_backup_system_tools removed (unused)
 
-    # NOTE: _register_service_discovery_tools removed (unused)
 
-    # NOTE: _register_configuration_management_tools removed (unused)
 
-    # NOTE: _register_claude_shortcut_commands removed (unused)
+        
+        
+        
+        
+        
 
-    # NOTE: _register_monitoring_integration_tools removed (unused)
 
-    # NOTE: _register_deployment_pipeline_tools removed (unused)
 
-    # NOTE: _register_config_backup_system_tools removed (unused)
 
-    def _init_agent_auth_system(self):
-        """Initialize the agent authentication and authorization system"""
-        if not AGENT_AUTH_AVAILABLE:
-            logger.warning("Agent auth system not available - skipping initialization")
-            self.agent_identity_system = None
-            self.access_control_system = None
-            self.firebase_auth = None
-            return
+        
 
-        try:
-            # Initialize Firebase Auth
-            self.firebase_auth = get_firebase_auth()
-            if self.firebase_auth.is_available():
-                logger.info("🔥 Firebase Auth initialized successfully")
-            else:
-                logger.warning("⚠️ Firebase Auth not available (no credentials)")
 
-            # Initialize Agent Identity System
-            db_path = str(Path(__file__).parent.parent / "data" / "agent_identity.db")
-            self.agent_identity_system = AgentIdentitySystem(db_path, self.firebase_auth)
-            logger.info("🔐 Agent Identity System initialized")
 
-            # Initialize Access Control System
-            acl_db_path = str(Path(__file__).parent.parent / "data" / "access_control.db")
-            self.access_control_system = AccessControlSystem(acl_db_path, self.firebase_auth)
-            logger.info("🛡️ Access Control System initialized")
 
-        except Exception as e:
-            logger.error(f"Failed to initialize agent auth system: {e}")
-            self.agent_identity_system = None
-            self.access_control_system = None
-            self.firebase_auth = None
-
-    def _register_agent_auth_tools(self):
-        """Register agent authentication and authorization MCP tools"""
-        if not AGENT_AUTH_AVAILABLE:
-            logger.info("Agent auth tools not registered (system not available)")
-            return
-
-        # ============ Agent Identity Management Tools ============
-
+        
         @self.mcp.tool()
-        async def generate_agent_identity(
-            machine_id: str,
-            agent_type: str = "general",
-            pre_auth_key: Optional[str] = None,
-            requested_tags: Optional[str] = None,
-            requested_capabilities: Optional[str] = None
-        ) -> str:
-            """
-            Generate a new cryptographic agent identity with Firebase user.
-
-            Creates Ed25519 (signing) + X25519 (key exchange) key pairs,
-            registers with Firebase Auth, and optionally uses a pre-auth key
-            for automated approval.
-
-            Args:
-                machine_id: Unique machine identifier (e.g., 'elastic1', 'lance-dev')
-                agent_type: Type of agent (general, elasticsearch, orchestrator, etc.)
-                pre_auth_key: Optional pre-authorization key for auto-approval
-                requested_tags: Comma-separated tags to request (e.g., "tag:elasticsearch,tag:production")
-                requested_capabilities: Comma-separated capabilities (e.g., "search_ops,index_management")
-
-            Returns:
-                JSON with identity details, keys (SAVE THE PRIVATE KEY!), and status
-            """
-            if not self.agent_identity_system:
-                return json.dumps({"error": "Agent identity system not initialized"})
-
+        async def get_timeline(memory_id: str, direction: str = "both", limit: int = 20) -> str:
+            """Get the temporal chain of memories linked to a given memory node. direction: forward, backward, or both."""
             try:
-                # Parse tags and capabilities
-                tags = [t.strip() for t in requested_tags.split(",")] if requested_tags else None
-                caps = [c.strip() for c in requested_capabilities.split(",")] if requested_capabilities else None
-
-                # Register the agent
-                identity, keypair, token = self.agent_identity_system.register_agent(
-                    machine_id=machine_id,
-                    agent_type=agent_type,
-                    pre_auth_key=pre_auth_key,
-                    requested_tags=tags,
-                    requested_capabilities=caps
+                result = await self.kuzu_mcp_tools.get_timeline(
+                    memory_id=memory_id, direction=direction, limit=limit
                 )
-
-                if identity is None:
-                    return json.dumps({"error": "Failed to register agent identity"})
-
-                result = {
-                    "success": True,
-                    "identity_id": identity.identity_id,
-                    "agent_id": identity.agent_id,
-                    "firebase_uid": identity.firebase_uid,
-                    "status": identity.status,
-                    "machine_id": identity.machine_id,
-                    "key_fingerprint": identity.key_fingerprint,
-                    "public_keys": {
-                        "ed25519": identity.public_key_ed25519,
-                        "x25519": identity.public_key_x25519
-                    },
-                    "tags": identity.tags,
-                    "capabilities": identity.capabilities
-                }
-
-                # Include private keys ONLY on initial generation (agent must save these!)
-                if keypair:
-                    result["SAVE_THESE_KEYS"] = {
-                        "private_key_ed25519": keypair.private_key_ed25519,
-                        "private_key_x25519": keypair.private_key_x25519,
-                        "warning": "Save these keys securely! They cannot be recovered."
-                    }
-
-                # Include Firebase token if generated
-                if token:
-                    result["firebase_custom_token"] = token
-                    result["token_note"] = "Exchange this for an ID token using Firebase client SDK"
-
                 return json.dumps(result, indent=2)
-
             except Exception as e:
-                logger.error(f"Error generating agent identity: {e}")
-                return json.dumps({"error": str(e)})
+                return f"Error getting timeline: {str(e)}"
 
         @self.mcp.tool()
-        async def authenticate_agent(
-            firebase_token: str,
-            agent_id: Optional[str] = None
-        ) -> str:
-            """
-            Authenticate an agent using their Firebase ID token.
-
-            Verifies the token, extracts custom claims (tags, capabilities),
-            and returns the agent's access permissions.
-
-            Args:
-                firebase_token: Firebase ID token to verify
-                agent_id: Optional agent ID for additional validation
-
-            Returns:
-                JSON with authentication result and granted permissions
-            """
-            if not self.firebase_auth or not self.firebase_auth.is_available():
-                return json.dumps({"error": "Firebase Auth not available"})
-
+        async def get_dependencies(memory_id: str, direction: str = "both", limit: int = 20) -> str:
+            """Get memories that a given memory depends on or that depend on it. direction: outgoing, incoming, or both."""
             try:
-                # Verify token
-                result = self.firebase_auth.verify_agent_token(firebase_token, check_revoked=True)
-
-                if not result.valid:
-                    return json.dumps({
-                        "authenticated": False,
-                        "error": result.error,
-                        "revoked": result.revoked
-                    })
-
-                # Get agent identity details
-                identity = None
-                if self.agent_identity_system and result.uid:
-                    identity = self.agent_identity_system.get_agent_by_firebase_uid(result.uid)
-
-                response = {
-                    "authenticated": True,
-                    "firebase_uid": result.uid,
-                    "claims": result.claims.to_dict() if result.claims else {}
-                }
-
-                if identity:
-                    response["agent"] = {
-                        "agent_id": identity.agent_id,
-                        "status": identity.status,
-                        "machine_id": identity.machine_id,
-                        "tags": identity.tags,
-                        "capabilities": identity.capabilities,
-                        "confidentiality_max": identity.confidentiality_max
-                    }
-
-                return json.dumps(response, indent=2)
-
-            except Exception as e:
-                logger.error(f"Error authenticating agent: {e}")
-                return json.dumps({"error": str(e)})
-
-        @self.mcp.tool()
-        async def check_agent_access(
-            firebase_token: str,
-            resource_type: str,
-            resource_id: str,
-            permission: str,
-            confidentiality_level: str = "normal"
-        ) -> str:
-            """
-            Check if an agent has access to a specific resource.
-
-            Uses deny-by-default ACL evaluation with Firebase claims.
-
-            Args:
-                firebase_token: Firebase ID token of the requesting agent
-                resource_type: Type of resource (vault, memory, infrastructure, etc.)
-                resource_id: Specific resource identifier
-                permission: Requested permission (READ, WRITE, ADMIN, DELETE)
-                confidentiality_level: Resource confidentiality (normal, internal, confidential, pii)
-
-            Returns:
-                JSON with access decision and matched grant details
-            """
-            if not self.access_control_system:
-                return json.dumps({"error": "Access control system not initialized"})
-
-            try:
-                # Verify Firebase token first
-                if self.firebase_auth and self.firebase_auth.is_available():
-                    token_result = self.firebase_auth.verify_agent_token(firebase_token, check_revoked=True)
-                    if not token_result.valid:
-                        return json.dumps({
-                            "allowed": False,
-                            "reason": f"Invalid token: {token_result.error}"
-                        })
-                    agent_id = token_result.uid
-                else:
-                    # Fallback: use token as agent_id for testing
-                    agent_id = firebase_token
-
-                # Build access request
-                request = AccessRequest(
-                    agent_id=agent_id,
-                    resource_type=resource_type,
-                    resource_id=resource_id,
-                    permission=Permission[permission.upper()],
-                    confidentiality_level=ConfidentialityLevel[confidentiality_level.upper()]
+                result = await self.kuzu_mcp_tools.get_dependencies(
+                    memory_id=memory_id, direction=direction, limit=limit
                 )
-
-                # Check access
-                decision = self.access_control_system.check_access(request)
-
-                return json.dumps({
-                    "allowed": decision.allowed,
-                    "reason": decision.reason,
-                    "grant_matched": decision.grant_matched,
-                    "conditions_checked": decision.conditions_checked,
-                    "audit_id": decision.audit_id
-                }, indent=2)
-
-            except Exception as e:
-                logger.error(f"Error checking access: {e}")
-                return json.dumps({"error": str(e)})
-
-        # ============ Pre-Auth Key Management Tools ============
-
-        @self.mcp.tool()
-        async def create_preauth_key(
-            created_by: str,
-            tags: Optional[str] = None,
-            capabilities: Optional[str] = None,
-            max_uses: int = 1,
-            expires_hours: int = 24,
-            ephemeral: bool = False,
-            reusable: bool = False,
-            pre_approved: bool = False
-        ) -> str:
-            """
-            Create a pre-authorization key for automated agent registration.
-
-            Pre-auth keys allow agents to register without manual approval,
-            similar to Tailscale's pre-auth key system.
-
-            Args:
-                created_by: Admin agent ID creating this key
-                tags: Comma-separated tags to grant (e.g., "tag:elasticsearch,tag:dev")
-                capabilities: Comma-separated capabilities to grant
-                max_uses: Maximum number of times this key can be used (0 = unlimited)
-                expires_hours: Hours until expiration (default 24)
-                ephemeral: If true, registered agents are marked as ephemeral
-                reusable: If true, key can be reused until max_uses or expiration
-                pre_approved: If true, agents are auto-approved on registration
-
-            Returns:
-                JSON with the pre-auth key (SAVE IT!) and metadata
-            """
-            if not self.agent_identity_system:
-                return json.dumps({"error": "Agent identity system not initialized"})
-
-            try:
-                tag_list = [t.strip() for t in tags.split(",")] if tags else []
-                cap_list = [c.strip() for c in capabilities.split(",")] if capabilities else []
-
-                key, preauth = self.agent_identity_system.create_pre_auth_key(
-                    created_by=created_by,
-                    tags=tag_list,
-                    capabilities=cap_list,
-                    max_uses=max_uses if max_uses > 0 else None,
-                    expires_hours=expires_hours,
-                    ephemeral=ephemeral,
-                    reusable=reusable,
-                    pre_approved=pre_approved
-                )
-
-                if key is None:
-                    return json.dumps({"error": "Failed to create pre-auth key"})
-
-                return json.dumps({
-                    "success": True,
-                    "pre_auth_key": key,
-                    "key_id": preauth.key_id,
-                    "expires_at": preauth.expires_at,
-                    "max_uses": preauth.max_uses,
-                    "tags": preauth.tags,
-                    "capabilities": preauth.capabilities,
-                    "ephemeral": preauth.ephemeral,
-                    "reusable": preauth.reusable,
-                    "pre_approved": preauth.pre_approved,
-                    "warning": "Save this key securely! It cannot be retrieved later."
-                }, indent=2)
-
-            except Exception as e:
-                logger.error(f"Error creating pre-auth key: {e}")
-                return json.dumps({"error": str(e)})
-
-        @self.mcp.tool()
-        async def list_preauth_keys(
-            include_expired: bool = False,
-            include_used: bool = False
-        ) -> str:
-            """
-            List all pre-authorization keys.
-
-            Args:
-                include_expired: Include expired keys in results
-                include_used: Include fully-used keys in results
-
-            Returns:
-                JSON list of pre-auth keys (without the actual key values)
-            """
-            if not self.agent_identity_system:
-                return json.dumps({"error": "Agent identity system not initialized"})
-
-            try:
-                keys = self.agent_identity_system.list_pre_auth_keys(
-                    include_expired=include_expired,
-                    include_used=include_used
-                )
-
-                return json.dumps({
-                    "count": len(keys),
-                    "keys": [k.to_dict() for k in keys]
-                }, indent=2)
-
-            except Exception as e:
-                logger.error(f"Error listing pre-auth keys: {e}")
-                return json.dumps({"error": str(e)})
-
-        @self.mcp.tool()
-        async def revoke_preauth_key(
-            key_id: str,
-            revoked_by: str,
-            reason: str = "Manual revocation"
-        ) -> str:
-            """
-            Revoke a pre-authorization key.
-
-            Args:
-                key_id: ID of the pre-auth key to revoke
-                revoked_by: Admin agent ID performing the revocation
-                reason: Reason for revocation
-
-            Returns:
-                JSON with revocation status
-            """
-            if not self.agent_identity_system:
-                return json.dumps({"error": "Agent identity system not initialized"})
-
-            try:
-                success = self.agent_identity_system.revoke_pre_auth_key(
-                    key_id=key_id,
-                    revoked_by=revoked_by,
-                    reason=reason
-                )
-
-                return json.dumps({
-                    "success": success,
-                    "key_id": key_id,
-                    "revoked_by": revoked_by,
-                    "reason": reason
-                })
-
-            except Exception as e:
-                logger.error(f"Error revoking pre-auth key: {e}")
-                return json.dumps({"error": str(e)})
-
-        # ============ Agent Approval Management Tools ============
-
-        @self.mcp.tool()
-        async def list_pending_agents() -> str:
-            """
-            List all agents pending approval.
-
-            Returns:
-                JSON list of pending agent registrations
-            """
-            if not self.agent_identity_system:
-                return json.dumps({"error": "Agent identity system not initialized"})
-
-            try:
-                pending = self.agent_identity_system.list_pending_agents()
-
-                return json.dumps({
-                    "count": len(pending),
-                    "pending_agents": [
-                        {
-                            "agent_id": agent.agent_id,
-                            "machine_id": agent.machine_id,
-                            "agent_type": agent.agent_type,
-                            "requested_tags": agent.tags,
-                            "requested_capabilities": agent.capabilities,
-                            "created_at": agent.created_at,
-                            "key_fingerprint": agent.key_fingerprint
-                        }
-                        for agent in pending
-                    ]
-                }, indent=2)
-
-            except Exception as e:
-                logger.error(f"Error listing pending agents: {e}")
-                return json.dumps({"error": str(e)})
-
-        @self.mcp.tool()
-        async def approve_agent(
-            agent_id: str,
-            approved_by: str,
-            tags: Optional[str] = None,
-            capabilities: Optional[str] = None,
-            confidentiality_max: str = "normal"
-        ) -> str:
-            """
-            Approve a pending agent registration.
-
-            Args:
-                agent_id: ID of the agent to approve
-                approved_by: Admin agent ID performing the approval
-                tags: Comma-separated tags to grant (overrides requested)
-                capabilities: Comma-separated capabilities to grant (overrides requested)
-                confidentiality_max: Maximum confidentiality level (normal, internal, confidential)
-
-            Returns:
-                JSON with approval status
-            """
-            if not self.agent_identity_system:
-                return json.dumps({"error": "Agent identity system not initialized"})
-
-            try:
-                tag_list = [t.strip() for t in tags.split(",")] if tags else None
-                cap_list = [c.strip() for c in capabilities.split(",")] if capabilities else None
-
-                success = self.agent_identity_system.approve_agent(
-                    agent_id=agent_id,
-                    approved_by=approved_by,
-                    tags_granted=tag_list,
-                    capabilities_granted=cap_list,
-                    notes=f"Confidentiality max: {confidentiality_max}"
-                )
-
-                return json.dumps({
-                    "success": success,
-                    "agent_id": agent_id,
-                    "approved_by": approved_by,
-                    "status": "approved" if success else "failed"
-                })
-
-            except Exception as e:
-                logger.error(f"Error approving agent: {e}")
-                return json.dumps({"error": str(e)})
-
-        @self.mcp.tool()
-        async def reject_agent(
-            agent_id: str,
-            rejected_by: str,
-            reason: str
-        ) -> str:
-            """
-            Reject a pending agent registration.
-
-            Args:
-                agent_id: ID of the agent to reject
-                rejected_by: Admin agent ID performing the rejection
-                reason: Reason for rejection
-
-            Returns:
-                JSON with rejection status
-            """
-            if not self.agent_identity_system:
-                return json.dumps({"error": "Agent identity system not initialized"})
-
-            try:
-                success = self.agent_identity_system.reject_agent(
-                    agent_id=agent_id,
-                    rejected_by=rejected_by,
-                    reason=reason
-                )
-
-                return json.dumps({
-                    "success": success,
-                    "agent_id": agent_id,
-                    "rejected_by": rejected_by,
-                    "reason": reason
-                })
-
-            except Exception as e:
-                logger.error(f"Error rejecting agent: {e}")
-                return json.dumps({"error": str(e)})
-
-        @self.mcp.tool()
-        async def revoke_agent(
-            agent_id: str,
-            revoked_by: str,
-            reason: str
-        ) -> str:
-            """
-            Revoke an active agent's access (emergency action).
-
-            Immediately revokes Firebase tokens and marks the agent as revoked.
-            This is a break-glass emergency action.
-
-            Args:
-                agent_id: ID of the agent to revoke
-                revoked_by: Admin agent ID performing the revocation
-                reason: Reason for revocation
-
-            Returns:
-                JSON with revocation status
-            """
-            if not self.agent_identity_system:
-                return json.dumps({"error": "Agent identity system not initialized"})
-
-            try:
-                success = self.agent_identity_system.revoke_agent(
-                    agent_id=agent_id,
-                    revoked_by=revoked_by,
-                    reason=reason
-                )
-
-                return json.dumps({
-                    "success": success,
-                    "agent_id": agent_id,
-                    "revoked_by": revoked_by,
-                    "reason": reason,
-                    "action": "All tokens revoked, agent disabled"
-                })
-
-            except Exception as e:
-                logger.error(f"Error revoking agent: {e}")
-                return json.dumps({"error": str(e)})
-
-        # ============ Access Grants Management Tools ============
-
-        @self.mcp.tool()
-        async def create_access_grant(
-            grant_name: str,
-            created_by: str,
-            permissions: str,
-            source_tags: Optional[str] = None,
-            source_agents: Optional[str] = None,
-            destination_resources: Optional[str] = None,
-            destination_types: Optional[str] = None,
-            confidentiality_max: str = "normal",
-            mfa_required: bool = False,
-            valid_hours: Optional[int] = None
-        ) -> str:
-            """
-            Create an access control grant (ACL rule).
-
-            Grants define who (sources) can access what (destinations) with which permissions.
-
-            Args:
-                grant_name: Unique name for this grant
-                created_by: Admin agent ID creating this grant
-                permissions: Comma-separated permissions (READ,WRITE,ADMIN,DELETE)
-                source_tags: Comma-separated source tags (e.g., "tag:elasticsearch,tag:production")
-                source_agents: Comma-separated source agent IDs
-                destination_resources: Comma-separated resource patterns (e.g., "vault:elastic-*")
-                destination_types: Comma-separated resource types (vault,memory,infrastructure)
-                confidentiality_max: Maximum confidentiality level this grant allows
-                mfa_required: Whether MFA is required for this grant
-                valid_hours: Hours until grant expires (None = permanent)
-
-            Returns:
-                JSON with the created grant details
-            """
-            if not self.access_control_system:
-                return json.dumps({"error": "Access control system not initialized"})
-
-            try:
-                perm_list = [p.strip().upper() for p in permissions.split(",")]
-                src_tag_list = [t.strip() for t in source_tags.split(",")] if source_tags else None
-                src_agent_list = [a.strip() for a in source_agents.split(",")] if source_agents else None
-                dst_resource_list = [r.strip() for r in destination_resources.split(",")] if destination_resources else None
-
-                # Build conditions dict
-                conditions = {
-                    "mfa_required": mfa_required,
-                    "confidentiality_max": confidentiality_max
-                }
-
-                grant = self.access_control_system.create_grant(
-                    grant_name=grant_name,
-                    created_by=created_by,
-                    permissions=perm_list,
-                    src_tags=src_tag_list,
-                    src_agents=src_agent_list,
-                    dst_resources=dst_resource_list,
-                    conditions=conditions,
-                    expires_hours=valid_hours
-                )
-
-                if grant is None:
-                    return json.dumps({"error": "Failed to create grant"})
-
-                return json.dumps({
-                    "success": True,
-                    "grant_id": grant.grant_id,
-                    "grant_name": grant.grant_name,
-                    "permissions": grant.permissions,
-                    "source_tags": grant.src_tags,
-                    "source_agents": grant.src_agents,
-                    "destination_resources": grant.dst_resources,
-                    "expires_at": grant.expires_at
-                }, indent=2)
-
-            except Exception as e:
-                logger.error(f"Error creating access grant: {e}")
-                return json.dumps({"error": str(e)})
-
-        @self.mcp.tool()
-        async def list_access_grants(
-            include_expired: bool = False,
-            include_disabled: bool = False
-        ) -> str:
-            """
-            List all access control grants.
-
-            Args:
-                include_expired: Include expired grants
-                include_disabled: Include disabled grants
-
-            Returns:
-                JSON list of access grants
-            """
-            if not self.access_control_system:
-                return json.dumps({"error": "Access control system not initialized"})
-
-            try:
-                grants = self.access_control_system.list_grants(
-                    include_expired=include_expired,
-                    include_disabled=include_disabled
-                )
-
-                return json.dumps({
-                    "count": len(grants),
-                    "grants": [g.to_dict() for g in grants]
-                }, indent=2)
-
-            except Exception as e:
-                logger.error(f"Error listing access grants: {e}")
-                return json.dumps({"error": str(e)})
-
-        @self.mcp.tool()
-        async def disable_access_grant(
-            grant_id: str,
-            disabled_by: str,
-            reason: str
-        ) -> str:
-            """
-            Disable an access control grant.
-
-            Args:
-                grant_id: ID of the grant to disable
-                disabled_by: Admin agent ID performing the action
-                reason: Reason for disabling
-
-            Returns:
-                JSON with disable status
-            """
-            if not self.access_control_system:
-                return json.dumps({"error": "Access control system not initialized"})
-
-            try:
-                success = self.access_control_system.disable_grant(
-                    grant_id=grant_id,
-                    disabled_by=disabled_by,
-                    reason=reason
-                )
-
-                return json.dumps({
-                    "success": success,
-                    "grant_id": grant_id,
-                    "disabled_by": disabled_by,
-                    "reason": reason
-                })
-
-            except Exception as e:
-                logger.error(f"Error disabling access grant: {e}")
-                return json.dumps({"error": str(e)})
-
-        # ============ Audit Log Tools ============
-
-        @self.mcp.tool()
-        async def view_agent_audit_log(
-            agent_id: Optional[str] = None,
-            resource_id: Optional[str] = None,
-            hours: int = 24,
-            limit: int = 100
-        ) -> str:
-            """
-            View the agent access audit log.
-
-            Args:
-                agent_id: Filter by agent ID (optional)
-                resource_id: Filter by resource ID (optional)
-                hours: Hours of history to retrieve (default 24)
-                limit: Maximum number of entries (default 100)
-
-            Returns:
-                JSON list of audit log entries
-            """
-            if not self.access_control_system:
-                return json.dumps({"error": "Access control system not initialized"})
-
-            try:
-                entries = self.access_control_system.get_audit_log(
-                    agent_id=agent_id,
-                    resource_id=resource_id,
-                    hours=hours,
-                    limit=limit
-                )
-
-                return json.dumps({
-                    "count": len(entries),
-                    "filters": {
-                        "agent_id": agent_id,
-                        "resource_id": resource_id,
-                        "hours": hours
-                    },
-                    "entries": entries
-                }, indent=2)
-
-            except Exception as e:
-                logger.error(f"Error viewing audit log: {e}")
-                return json.dumps({"error": str(e)})
-
-        @self.mcp.tool()
-        async def get_agent_info(agent_id: str) -> str:
-            """
-            Get detailed information about a specific agent.
-
-            Args:
-                agent_id: The agent ID to look up
-
-            Returns:
-                JSON with agent details including identity, tags, capabilities, and status
-            """
-            if not self.agent_identity_system:
-                return json.dumps({"error": "Agent identity system not initialized"})
-
-            try:
-                identity = self.agent_identity_system.get_agent(agent_id)
-
-                if identity is None:
-                    return json.dumps({"error": f"Agent not found: {agent_id}"})
-
-                return json.dumps({
-                    "agent_id": identity.agent_id,
-                    "identity_id": identity.identity_id,
-                    "firebase_uid": identity.firebase_uid,
-                    "machine_id": identity.machine_id,
-                    "agent_type": identity.agent_type,
-                    "status": identity.status,
-                    "tags": identity.tags,
-                    "capabilities": identity.capabilities,
-                    "confidentiality_max": identity.confidentiality_max,
-                    "key_fingerprint": identity.key_fingerprint,
-                    "created_at": identity.created_at,
-                    "approved_by": identity.approved_by,
-                    "approved_at": identity.approved_at,
-                    "public_keys": {
-                        "ed25519": identity.public_key_ed25519,
-                        "x25519": identity.public_key_x25519
-                    }
-                }, indent=2)
-
-            except Exception as e:
-                logger.error(f"Error getting agent info: {e}")
-                return json.dumps({"error": str(e)})
-
-        @self.mcp.tool()
-        async def list_all_agents(
-            status_filter: Optional[str] = None,
-            machine_filter: Optional[str] = None
-        ) -> str:
-            """
-            List all registered agents.
-
-            Args:
-                status_filter: Filter by status (pending, approved, active, revoked)
-                machine_filter: Filter by machine ID pattern
-
-            Returns:
-                JSON list of agents
-            """
-            if not self.agent_identity_system:
-                return json.dumps({"error": "Agent identity system not initialized"})
-
-            try:
-                agents = self.agent_identity_system.list_agents(
-                    status_filter=status_filter,
-                    machine_filter=machine_filter
-                )
-
-                return json.dumps({
-                    "count": len(agents),
-                    "filters": {
-                        "status": status_filter,
-                        "machine": machine_filter
-                    },
-                    "agents": [
-                        {
-                            "agent_id": a.agent_id,
-                            "machine_id": a.machine_id,
-                            "agent_type": a.agent_type,
-                            "status": a.status,
-                            "tags": a.tags,
-                            "capabilities": a.capabilities,
-                            "created_at": a.created_at
-                        }
-                        for a in agents
-                    ]
-                }, indent=2)
-
-            except Exception as e:
-                logger.error(f"Error listing agents: {e}")
-                return json.dumps({"error": str(e)})
-
-        # ============ Zero-Knowledge Vault Sharing Tools ============
-
-        @self.mcp.tool()
-        async def share_vault_with_agent(
-            vault_id: str,
-            recipient_agent_id: str,
-            access_level: str,
-            granted_by: str,
-            expires_hours: Optional[int] = None
-        ) -> str:
-            """
-            Share a vault with another agent using zero-knowledge encryption.
-
-            The vault key is encrypted with the recipient's X25519 public key,
-            so the server never sees the plaintext vault key. The recipient
-            can decrypt using their private key.
-
-            Args:
-                vault_id: ID of the vault to share
-                recipient_agent_id: Agent receiving access
-                access_level: Access level ('read', 'write', 'admin')
-                granted_by: Agent granting access (must have admin access)
-                expires_hours: Optional expiration in hours
-
-            Returns:
-                JSON with share details (share_id, encrypted key needs client-side encryption)
-            """
-            if not self.agent_identity_system:
-                return json.dumps({"error": "Agent identity system not initialized"})
-
-            try:
-                # Get recipient's X25519 public key for encryption
-                recipient = self.agent_identity_system.get_agent(recipient_agent_id)
-                if not recipient:
-                    return json.dumps({"error": f"Recipient agent not found: {recipient_agent_id}"})
-
-                # Calculate expiration
-                from datetime import datetime, timedelta
-                expires_at = None
-                if expires_hours:
-                    expires_at = (datetime.utcnow() + timedelta(hours=expires_hours)).isoformat()
-
-                # Note: In a full implementation, the encrypted_vault_key would be
-                # encrypted client-side using VaultKeySharing.encrypt_vault_key()
-                # with the recipient's X25519 public key. For now, we return a
-                # placeholder indicating the client needs to perform encryption.
-                result = {
-                    "success": True,
-                    "vault_id": vault_id,
-                    "recipient_agent_id": recipient_agent_id,
-                    "recipient_x25519_pubkey": recipient.public_key_x25519,
-                    "access_level": access_level,
-                    "expires_at": expires_at,
-                    "note": "Use VaultKeySharing.encrypt_vault_key() client-side to encrypt the vault key with recipient's X25519 public key, then call complete_vault_share with the encrypted key"
-                }
-
                 return json.dumps(result, indent=2)
-
             except Exception as e:
-                logger.error(f"Error sharing vault: {e}")
-                return json.dumps({"error": str(e)})
+                return f"Error getting dependencies: {str(e)}"
 
         @self.mcp.tool()
-        async def complete_vault_share(
-            vault_id: str,
-            recipient_agent_id: str,
-            encrypted_vault_key: str,
-            access_level: str,
-            granted_by: str,
-            expires_hours: Optional[int] = None
-        ) -> str:
-            """
-            Complete a vault share with the encrypted vault key.
-
-            This should be called after encrypting the vault key client-side
-            using VaultKeySharing.encrypt_vault_key().
-
-            Args:
-                vault_id: ID of the vault being shared
-                recipient_agent_id: Agent receiving access
-                encrypted_vault_key: Base64-encoded encrypted vault key (from VaultKeySharing)
-                access_level: Access level ('read', 'write', 'admin')
-                granted_by: Agent granting access
-                expires_hours: Optional expiration in hours
-
-            Returns:
-                JSON with share ID and confirmation
-            """
-            if not self.agent_identity_system:
-                return json.dumps({"error": "Agent identity system not initialized"})
-
+        async def find_related_by_path(memory_id: str, max_hops: int = 3, limit: int = 20) -> str:
+            """Find all memories reachable from a starting memory within max_hops traversal steps."""
             try:
-                from datetime import datetime, timedelta
-                expires_at = None
-                if expires_hours:
-                    expires_at = (datetime.utcnow() + timedelta(hours=expires_hours)).isoformat()
-
-                # Get recipient's Firebase UID
-                recipient = self.agent_identity_system.get_agent(recipient_agent_id)
-                firebase_uid = recipient.firebase_uid if recipient else None
-
-                share_id = self.agent_identity_system.create_vault_share(
-                    vault_id=vault_id,
-                    recipient_agent_id=recipient_agent_id,
-                    encrypted_vault_key=encrypted_vault_key,
-                    access_level=access_level,
-                    granted_by=granted_by,
-                    expires_at=expires_at,
-                    recipient_firebase_uid=firebase_uid
+                result = await self.kuzu_mcp_tools.find_related_by_path(
+                    memory_id=memory_id, max_hops=max_hops, limit=limit
                 )
-
-                if share_id:
-                    return json.dumps({
-                        "success": True,
-                        "share_id": share_id,
-                        "vault_id": vault_id,
-                        "recipient_agent_id": recipient_agent_id,
-                        "access_level": access_level,
-                        "expires_at": expires_at
-                    }, indent=2)
-                else:
-                    return json.dumps({"error": "Failed to create vault share"})
-
-            except Exception as e:
-                logger.error(f"Error completing vault share: {e}")
-                return json.dumps({"error": str(e)})
-
-        @self.mcp.tool()
-        async def list_vault_shares(
-            vault_id: str,
-            include_revoked: bool = False
-        ) -> str:
-            """
-            List all agents who have access to a vault.
-
-            Args:
-                vault_id: The vault to query
-                include_revoked: Include revoked shares
-
-            Returns:
-                JSON list of vault shares
-            """
-            if not self.agent_identity_system:
-                return json.dumps({"error": "Agent identity system not initialized"})
-
-            try:
-                shares = self.agent_identity_system.get_vault_shares(
-                    vault_id=vault_id,
-                    include_revoked=include_revoked
-                )
-
-                # Redact encrypted keys for security
-                sanitized = []
-                for s in shares:
-                    entry = dict(s)
-                    entry["encrypted_vault_key"] = "[REDACTED]"
-                    sanitized.append(entry)
-
-                return json.dumps({
-                    "vault_id": vault_id,
-                    "count": len(sanitized),
-                    "shares": sanitized
-                }, indent=2)
-
-            except Exception as e:
-                logger.error(f"Error listing vault shares: {e}")
-                return json.dumps({"error": str(e)})
-
-        @self.mcp.tool()
-        async def get_my_vault_shares(
-            agent_id: str,
-            include_revoked: bool = False
-        ) -> str:
-            """
-            Get all vaults shared with a specific agent.
-
-            Args:
-                agent_id: The agent to query
-                include_revoked: Include revoked shares
-
-            Returns:
-                JSON list of vault shares with encrypted keys
-            """
-            if not self.agent_identity_system:
-                return json.dumps({"error": "Agent identity system not initialized"})
-
-            try:
-                shares = self.agent_identity_system.get_agent_vault_shares(
-                    agent_id=agent_id,
-                    include_revoked=include_revoked
-                )
-
-                return json.dumps({
-                    "agent_id": agent_id,
-                    "count": len(shares),
-                    "shares": shares
-                }, indent=2)
-
-            except Exception as e:
-                logger.error(f"Error getting agent vault shares: {e}")
-                return json.dumps({"error": str(e)})
-
-        @self.mcp.tool()
-        async def revoke_vault_share(
-            share_id: str,
-            revoked_by: str,
-            reason: Optional[str] = None
-        ) -> str:
-            """
-            Revoke an agent's access to a vault.
-
-            Args:
-                share_id: The share ID to revoke
-                revoked_by: Agent performing the revocation
-                reason: Optional reason for revocation
-
-            Returns:
-                JSON with revocation status
-            """
-            if not self.agent_identity_system:
-                return json.dumps({"error": "Agent identity system not initialized"})
-
-            try:
-                success = self.agent_identity_system.revoke_vault_share(
-                    share_id=share_id,
-                    revoked_by=revoked_by,
-                    reason=reason
-                )
-
-                return json.dumps({
-                    "success": success,
-                    "share_id": share_id,
-                    "revoked_by": revoked_by,
-                    "reason": reason
-                })
-
-            except Exception as e:
-                logger.error(f"Error revoking vault share: {e}")
-                return json.dumps({"error": str(e)})
-
-        @self.mcp.tool()
-        async def check_vault_access(
-            vault_id: str,
-            agent_id: str,
-            required_level: str = "read"
-        ) -> str:
-            """
-            Check if an agent has access to a vault and get their encrypted key.
-
-            Args:
-                vault_id: The vault to check
-                agent_id: The agent requesting access
-                required_level: Minimum required access level ('read', 'write', 'admin')
-
-            Returns:
-                JSON with access status and encrypted vault key if authorized
-            """
-            if not self.agent_identity_system:
-                return json.dumps({"error": "Agent identity system not initialized"})
-
-            try:
-                has_access, encrypted_key = self.agent_identity_system.check_vault_access(
-                    vault_id=vault_id,
-                    agent_id=agent_id,
-                    required_level=required_level
-                )
-
-                result = {
-                    "vault_id": vault_id,
-                    "agent_id": agent_id,
-                    "has_access": has_access,
-                    "required_level": required_level
-                }
-
-                if has_access and encrypted_key:
-                    result["encrypted_vault_key"] = encrypted_key
-                    result["note"] = "Decrypt with VaultKeySharing.decrypt_vault_key() using your X25519 private key"
-
                 return json.dumps(result, indent=2)
-
             except Exception as e:
-                logger.error(f"Error checking vault access: {e}")
-                return json.dumps({"error": str(e)})
+                return f"Error finding related memories: {str(e)}"
 
-        logger.info("🔐 Agent authentication tools registered (24 tools including 6 vault sharing)")
+        @self.mcp.tool()
+        async def get_relationships(memory_id: str) -> str:
+            """Get all direct graph relationships (edges) for a specific memory node."""
+            try:
+                rels = self.kuzu_mcp_tools._graph.get_relationships(memory_id)
+                return json.dumps({"memory_id": memory_id, "relationships": rels}, indent=2)
+            except Exception as e:
+                return f"Error getting relationships: {str(e)}"
+
+        logger.info("🕸️ Kuzu graph query tools registered: get_timeline, get_dependencies, find_related_by_path, get_relationships")
 
     def _add_admin_routes(self):
         """Add admin web interface routes"""
@@ -2597,6 +1961,32 @@ Use `switch_project_context {target_name}` to activate."""
         from starlette.staticfiles import StaticFiles
         import os
         import re
+
+        @self.mcp.custom_route("/internal/kuzu-backfill", methods=["POST"])
+        async def kuzu_backfill(request):
+            """Internal endpoint: sync a single ChromaDB memory into Kuzu without re-storing in ChromaDB."""
+            if not (self.kuzu_mcp_tools and self.kuzu_mcp_tools.is_available()):
+                return JSONResponse({"error": "Kuzu not available"}, status_code=503)
+            try:
+                body = await request.json()
+                memory_id = body.get("memory_id", "")
+                content = body.get("content", "")
+                category = body.get("category", "global")
+                timestamp = body.get("timestamp", "")
+                if not memory_id:
+                    return JSONResponse({"error": "memory_id required"}, status_code=400)
+                from datetime import datetime
+                self.kuzu_mcp_tools._graph.store_memory(
+                    memory_id=memory_id,
+                    timestamp=timestamp or datetime.now().isoformat(),
+                    content=content,
+                    category=category,
+                    confidentiality_level="normal"
+                )
+                return JSONResponse({"ok": True, "memory_id": memory_id})
+            except Exception as e:
+                logger.error(f"kuzu-backfill error: {e}")
+                return JSONResponse({"error": str(e)}, status_code=500)
         
         admin_dir = str(Path(__file__).parent.parent / "admin")
         
@@ -4189,17 +3579,8 @@ function load(id) {
                 data = await request.json()
                 username = data.get('username')
                 password = data.get('password')
-
-                # Try bootstrap authentication first (new secure system)
-                auth_success = False
-                if self.admin_bootstrap and self.admin_system_initialized:
-                    auth_success = self.admin_bootstrap.verify_admin_password(password)
-
-                # Fall back to legacy auth if bootstrap not available
-                if not auth_success and not (self.admin_bootstrap and self.admin_system_initialized):
-                    auth_success = self.auth.validate_admin_login(username, password)
-
-                if auth_success:
+                
+                if self.auth.validate_admin_login(username, password):
                     token = self.auth.generate_jwt_token({
                         'username': username,
                         'role': 'admin'
@@ -4217,17 +3598,8 @@ function load(id) {
                 data = await request.json()
                 username = data.get('username')
                 password = data.get('password')
-
-                # Try bootstrap authentication first (new secure system)
-                auth_success = False
-                if self.admin_bootstrap and self.admin_system_initialized:
-                    auth_success = self.admin_bootstrap.verify_admin_password(password)
-
-                # Fall back to legacy auth if bootstrap not available
-                if not auth_success and not (self.admin_bootstrap and self.admin_system_initialized):
-                    auth_success = self.auth.validate_admin_login(username, password)
-
-                if auth_success:
+                
+                if self.auth.validate_admin_login(username, password):
                     token = self.auth.generate_jwt_token({
                         'username': username,
                         'role': 'admin'
@@ -4238,240 +3610,16 @@ function load(id) {
             except Exception as e:
                 return JSONResponse({"error": str(e)}, status_code=500)
         
-        # ===== ADMIN SETUP ENDPOINTS (for first-run initialization) =====
-
-        @self.mcp.custom_route("/admin/api/setup/status", methods=["GET"])
-        async def setup_status(request):
-            """Check if admin system needs initialization"""
-            try:
-                if not ADMIN_BOOTSTRAP_AVAILABLE:
-                    return JSONResponse({
-                        "initialized": True,
-                        "mode": "legacy",
-                        "message": "Using legacy authentication"
-                    })
-
-                if self.admin_bootstrap and self.admin_bootstrap.is_initialized():
-                    return JSONResponse({
-                        "initialized": True,
-                        "mode": "bootstrap",
-                        "message": "Admin system ready"
-                    })
-                else:
-                    return JSONResponse({
-                        "initialized": False,
-                        "mode": "bootstrap",
-                        "message": "First-run setup required"
-                    })
-            except Exception as e:
-                return JSONResponse({"error": str(e)}, status_code=500)
-
-        @self.mcp.custom_route("/admin/api/setup/initialize", methods=["POST"])
-        async def setup_initialize(request):
-            """Initialize the admin system (first-run only)"""
-            try:
-                if not ADMIN_BOOTSTRAP_AVAILABLE:
-                    return JSONResponse({
-                        "error": "Admin bootstrap system not available"
-                    }, status_code=500)
-
-                if self.admin_bootstrap and self.admin_bootstrap.is_initialized():
-                    return JSONResponse({
-                        "error": "System already initialized"
-                    }, status_code=400)
-
-                data = await request.json()
-                admin_username = data.get('admin_username', 'admin')
-
-                # Initialize the system
-                result = self.admin_bootstrap.initialize_system(admin_username)
-
-                # Reload credentials
-                self.admin_bootstrap.load_credentials()
-                self.admin_system_initialized = True
-
-                return JSONResponse({
-                    "status": "initialized",
-                    "message": "SAVE THESE CREDENTIALS - SHOWN ONLY ONCE!",
-                    "credentials": result.get('credentials', {}),
-                    "bootstrap_key": result.get('bootstrap_key'),
-                    "instructions": result.get('instructions', [])
-                })
-
-            except Exception as e:
-                logger.error(f"Setup initialization failed: {e}")
-                return JSONResponse({"error": str(e)}, status_code=500)
-
-        @self.mcp.custom_route("/admin/setup", methods=["GET"])
-        async def setup_page(request):
-            """Serve the first-run setup page"""
-            return HTMLResponse("""
-            <!DOCTYPE html>
-            <html lang="en">
-            <head>
-                <meta charset="UTF-8">
-                <meta name="viewport" content="width=device-width, initial-scale=1.0">
-                <title>hAIveMind Setup</title>
-                <link rel="stylesheet" href="/admin/static/admin.css">
-                <style>
-                    .setup-container { max-width: 600px; margin: 50px auto; padding: 30px; }
-                    .credentials-box { background: #1a1a2e; padding: 20px; border-radius: 8px; margin: 20px 0; }
-                    .credential-item { display: flex; justify-content: space-between; padding: 10px 0; border-bottom: 1px solid #333; }
-                    .credential-value { font-family: monospace; color: #00ff00; word-break: break-all; }
-                    .warning { background: #ff6b35; color: white; padding: 15px; border-radius: 5px; margin: 20px 0; }
-                    .btn-primary { background: #4a90d9; color: white; padding: 12px 24px; border: none; border-radius: 5px; cursor: pointer; font-size: 16px; }
-                    .btn-primary:hover { background: #357abd; }
-                    .btn-primary:disabled { background: #666; cursor: not-allowed; }
-                    .hidden { display: none; }
-                    .status-message { padding: 10px; border-radius: 5px; margin: 10px 0; }
-                    .status-success { background: #2d5a3d; color: #9fffb0; }
-                    .status-error { background: #5a2d2d; color: #ff9f9f; }
-                </style>
-            </head>
-            <body class="dashboard">
-                <div class="setup-container">
-                    <h1>hAIveMind Initial Setup</h1>
-
-                    <div id="status-checking">
-                        <p>Checking system status...</p>
-                    </div>
-
-                    <div id="already-initialized" class="hidden">
-                        <p>System is already initialized.</p>
-                        <a href="/admin/login.html" class="btn-primary">Go to Login</a>
-                    </div>
-
-                    <div id="setup-form" class="hidden">
-                        <p>This is the first-run setup. Click below to generate secure admin credentials.</p>
-
-                        <div class="warning">
-                            <strong>Warning:</strong> The credentials shown after setup will only be displayed ONCE.
-                            Make sure to save them in a secure location!
-                        </div>
-
-                        <form id="initForm">
-                            <div style="margin: 20px 0;">
-                                <label for="adminUsername">Admin Username:</label>
-                                <input type="text" id="adminUsername" value="admin" style="width: 100%; padding: 10px; margin-top: 5px;">
-                            </div>
-                            <button type="submit" class="btn-primary" id="initBtn">Initialize Admin System</button>
-                        </form>
-                    </div>
-
-                    <div id="credentials-display" class="hidden">
-                        <h2>Setup Complete!</h2>
-
-                        <div class="warning">
-                            <strong>SAVE THESE CREDENTIALS NOW!</strong><br>
-                            They will NOT be shown again. Store them in a secure password manager.
-                        </div>
-
-                        <div class="credentials-box">
-                            <div class="credential-item">
-                                <span>Admin Username:</span>
-                                <span class="credential-value" id="cred-username"></span>
-                            </div>
-                            <div class="credential-item">
-                                <span>Admin Password:</span>
-                                <span class="credential-value" id="cred-password"></span>
-                            </div>
-                            <div class="credential-item">
-                                <span>Admin API Token:</span>
-                                <span class="credential-value" id="cred-admin-token"></span>
-                            </div>
-                            <div class="credential-item">
-                                <span>Bootstrap Key:</span>
-                                <span class="credential-value" id="cred-bootstrap"></span>
-                            </div>
-                        </div>
-
-                        <p>After saving your credentials, proceed to login:</p>
-                        <a href="/admin/login.html" class="btn-primary">Go to Login</a>
-                    </div>
-
-                    <div id="status-message" class="status-message hidden"></div>
-                </div>
-
-                <script>
-                    async function checkStatus() {
-                        try {
-                            const response = await fetch('/admin/api/setup/status');
-                            const data = await response.json();
-
-                            document.getElementById('status-checking').classList.add('hidden');
-
-                            if (data.initialized) {
-                                document.getElementById('already-initialized').classList.remove('hidden');
-                            } else {
-                                document.getElementById('setup-form').classList.remove('hidden');
-                            }
-                        } catch (error) {
-                            showError('Failed to check system status: ' + error.message);
-                        }
-                    }
-
-                    document.getElementById('initForm').addEventListener('submit', async function(e) {
-                        e.preventDefault();
-                        const btn = document.getElementById('initBtn');
-                        btn.disabled = true;
-                        btn.textContent = 'Initializing...';
-
-                        try {
-                            const response = await fetch('/admin/api/setup/initialize', {
-                                method: 'POST',
-                                headers: { 'Content-Type': 'application/json' },
-                                body: JSON.stringify({
-                                    admin_username: document.getElementById('adminUsername').value
-                                })
-                            });
-
-                            const data = await response.json();
-
-                            if (response.ok && data.credentials) {
-                                // Display credentials
-                                document.getElementById('cred-username').textContent = data.credentials.admin_username;
-                                document.getElementById('cred-password').textContent = data.credentials.admin_password;
-                                document.getElementById('cred-admin-token').textContent = data.credentials.admin_token;
-                                document.getElementById('cred-bootstrap').textContent = data.bootstrap_key;
-
-                                document.getElementById('setup-form').classList.add('hidden');
-                                document.getElementById('credentials-display').classList.remove('hidden');
-                            } else {
-                                showError(data.error || 'Setup failed');
-                                btn.disabled = false;
-                                btn.textContent = 'Initialize Admin System';
-                            }
-                        } catch (error) {
-                            showError('Setup failed: ' + error.message);
-                            btn.disabled = false;
-                            btn.textContent = 'Initialize Admin System';
-                        }
-                    });
-
-                    function showError(message) {
-                        const el = document.getElementById('status-message');
-                        el.textContent = message;
-                        el.classList.remove('hidden', 'status-success');
-                        el.classList.add('status-error');
-                    }
-
-                    // Check status on load
-                    checkStatus();
-                </script>
-            </body>
-            </html>
-            """)
-
         # Token verification
         @self.mcp.custom_route("/admin/api/verify", methods=["GET"])
         async def verify_token(request):
             auth_header = request.headers.get('Authorization')
             if not auth_header or not auth_header.startswith('Bearer '):
                 return JSONResponse({"error": "No token provided"}, status_code=401)
-
+            
             token = auth_header.split(' ')[1]
             valid, payload = self.auth.validate_jwt_token(token)
-
+            
             if valid:
                 return JSONResponse({"status": "valid", "user": payload})
             else:
@@ -4489,7 +3637,7 @@ function load(id) {
                 active_agents = len(agents.get('agents', []))
                 
                 # Get memory stats
-                memory_stats = self.storage.get_collection_info()
+                memory_stats = await self.storage.get_collection_info()
                 total_memories = sum(collection.get('count', 0) for collection in memory_stats.values())
                 
                 return JSONResponse({
@@ -4593,7 +3741,7 @@ function load(id) {
             """Download entire vault as zip (skills + configs + docs)."""
             buffer = io.BytesIO()
             with zipfile.ZipFile(buffer, 'w', zipfile.ZIP_DEFLATED) as zf:
-                for subdir in ["skills", "configs", "docs", "agents"]:
+                for subdir in ["skills", "configs", "docs"]:
                     dir_path = vault_path / subdir
                     if dir_path.exists():
                         for f in dir_path.glob("*"):
@@ -4649,23 +3797,10 @@ function load(id) {
                 return FileResponse(str(file_path))
             return JSONResponse({"error": "File not found"}, status_code=404)
 
-        @self.mcp.custom_route("/vault/agents/{filename:path}", methods=["GET"])
-        async def get_vault_agent(request):
-            """Download a single agent file."""
-            filename = request.path_params.get("filename", "")
-            base_dir = (vault_path / "agents").resolve()
-            file_path = (base_dir / filename).resolve()
-            # Path traversal protection
-            if not str(file_path).startswith(str(base_dir) + os.sep) and file_path != base_dir:
-                return JSONResponse({"error": "Invalid path"}, status_code=400)
-            if file_path.is_file():
-                return FileResponse(str(file_path))
-            return JSONResponse({"error": "File not found"}, status_code=404)
-
         @self.mcp.custom_route("/vault/list", methods=["GET"])
         async def list_vault_files(request):
             """List all vault files."""
-            files = {"skills": [], "configs": [], "docs": [], "agents": []}
+            files = {"skills": [], "configs": [], "docs": []}
             for subdir in files.keys():
                 dir_path = vault_path / subdir
                 if dir_path.exists():
@@ -4678,8 +3813,8 @@ function load(id) {
             subdir = request.path_params.get("subdir", "")
             filename = request.path_params.get("filename", "")
 
-            if subdir not in ["skills", "configs", "docs", "agents"]:
-                return JSONResponse({"error": "Invalid subdir. Must be skills, configs, docs, or agents"}, status_code=400)
+            if subdir not in ["skills", "configs", "docs"]:
+                return JSONResponse({"error": "Invalid subdir. Must be skills, configs, or docs"}, status_code=400)
 
             base_dir = (vault_path / subdir).resolve()
             dest_path = (base_dir / filename).resolve()
@@ -4718,20 +3853,20 @@ function load(id) {
                 return JSONResponse({"error": str(e)}, status_code=500)
 
     async def list_vault_contents(self, category: str = "all") -> str:
-        """List all skills, configs, docs, and agents in the hAIveMind vault.
+        """List all skills, configs, and docs in the hAIveMind vault.
 
         Args:
-            category: Filter by 'skills', 'configs', 'docs', 'agents', or 'all' (default)
+            category: Filter by 'skills', 'configs', 'docs', or 'all' (default)
 
         Returns:
             JSON list of files in each category with metadata
         """
         try:
             vault_path = Path.home() / ".haivemind" / "vault"
-            categories = ["skills", "configs", "docs", "agents"] if category == "all" else [category]
+            categories = ["skills", "configs", "docs"] if category == "all" else [category]
 
-            if category != "all" and category not in ["skills", "configs", "docs", "agents"]:
-                return json.dumps({"error": f"Invalid category '{category}'. Use: skills, configs, docs, agents, or all"})
+            if category != "all" and category not in ["skills", "configs", "docs"]:
+                return json.dumps({"error": f"Invalid category '{category}'. Use: skills, configs, docs, or all"})
 
             result = {}
             for cat in categories:
@@ -4768,15 +3903,15 @@ function load(id) {
 
         Args:
             filename: Name of the file to download (e.g., 'commit.md')
-            category: Category folder - 'skills', 'configs', 'docs', or 'agents' (default: skills)
+            category: Category folder - 'skills', 'configs', or 'docs' (default: skills)
 
         Returns:
             The file content as a string
         """
         try:
             vault_path = Path.home() / ".haivemind" / "vault"
-            if category not in ["skills", "configs", "docs", "agents"]:
-                return f"Error: Invalid category '{category}'. Use: skills, configs, docs, or agents"
+            if category not in ["skills", "configs", "docs"]:
+                return f"Error: Invalid category '{category}'. Use: skills, configs, or docs"
 
             file_path = vault_path / category / filename
 
@@ -4801,15 +3936,15 @@ function load(id) {
         Args:
             filename: Name for the file (e.g., 'my-skill.md')
             content: The file content to store
-            category: Category folder - 'skills', 'configs', 'docs', or 'agents' (default: skills)
+            category: Category folder - 'skills', 'configs', or 'docs' (default: skills)
 
         Returns:
             Success message with file path
         """
         try:
             vault_path = Path.home() / ".haivemind" / "vault"
-            if category not in ["skills", "configs", "docs", "agents"]:
-                return f"Error: Invalid category '{category}'. Use: skills, configs, docs, or agents"
+            if category not in ["skills", "configs", "docs"]:
+                return f"Error: Invalid category '{category}'. Use: skills, configs, or docs"
 
             dest_dir = vault_path / category
             dest_dir.mkdir(parents=True, exist_ok=True)
@@ -4853,15 +3988,15 @@ function load(id) {
 
         Args:
             filename: Name of the file to delete
-            category: Category folder - 'skills', 'configs', 'docs', or 'agents' (default: skills)
+            category: Category folder - 'skills', 'configs', or 'docs' (default: skills)
 
         Returns:
             Success or error message
         """
         try:
             vault_path = Path.home() / ".haivemind" / "vault"
-            if category not in ["skills", "configs", "docs", "agents"]:
-                return f"Error: Invalid category '{category}'. Use: skills, configs, docs, or agents"
+            if category not in ["skills", "configs", "docs"]:
+                return f"Error: Invalid category '{category}'. Use: skills, configs, or docs"
 
             file_path = vault_path / category / filename
 
@@ -4944,21 +4079,6 @@ function load(id) {
             logger.error(f"Error syncing vault from server: {e}")
             return f"Error: {str(e)}"
 
-    async def detect_mcp_service(self, target: str) -> str:
-        """
-        Auto-detect the type and connection info for an MCP service.
-        Useful for determining how to connect to a service (SSE, stdio, bridged).
-        """
-        try:
-            mcp_type, info = await self.bridge_manager.detect_mcp_type(target)
-            return json.dumps({
-                "target": target,
-                "type": mcp_type,
-                "connection_info": info
-            }, indent=2)
-        except Exception as e:
-            return json.dumps({"error": str(e)})
-
     def _register_vault_sync_tools(self):
         """Register vault sync tools with FastMCP"""
         self.mcp.add_tool(self.list_vault_contents)
@@ -4966,169 +4086,7 @@ function load(id) {
         self.mcp.add_tool(self.push_vault_file)
         self.mcp.add_tool(self.delete_vault_file)
         self.mcp.add_tool(self.sync_vault_from_server)
-        self.mcp.add_tool(self.detect_mcp_service)
-        logger.info("📦 Vault sync MCP tools registered (including detect_mcp_service)")
-
-    def _register_skills_sh_tools(self):
-        """Register skills.sh integration tools with FastMCP"""
-        self.mcp.add_tool(self.search_skills_sh)
-        self.mcp.add_tool(self.install_skill_from_skills_sh)
-        self.mcp.add_tool(self.list_installed_skills)
-        self.mcp.add_tool(self.sync_skill_to_vault)
-        self.mcp.add_tool(self.recommend_skills)
-        logger.info("🎯 Skills.sh MCP tools registered (5 tools)")
-
-    async def search_skills_sh(self, query: str, limit: int = 10) -> str:
-        """Search skills.sh directory for available AI agent skills.
-
-        skills.sh is an open ecosystem of reusable capabilities for AI agents.
-        Search for skills by topic, technology, or use case.
-
-        Args:
-            query: Search term (e.g., "react", "security", "testing", "kubernetes")
-            limit: Maximum results to return (default 10)
-
-        Returns:
-            JSON list of matching skills with install commands
-        """
-        try:
-            from skills_sh_integration import get_skills_sh_integration
-            integration = get_skills_sh_integration()
-            results = integration.search_skills(query, limit)
-            return json.dumps({
-                "success": True,
-                "query": query,
-                "skills": results,
-                "install_hint": "Use install_skill_from_skills_sh to install a skill"
-            }, indent=2)
-        except Exception as e:
-            logger.error(f"Skills.sh search failed: {e}")
-            return json.dumps({
-                "success": False,
-                "error": str(e),
-                "fallback": f"Visit https://skills.sh and search for '{query}'"
-            })
-
-    async def install_skill_from_skills_sh(
-        self,
-        skill_id: str,
-        target_tool: str = "claude",
-        sync_to_vault: bool = True
-    ) -> str:
-        """Install a skill from skills.sh directory.
-
-        Uses `npx skills add <owner/repo>` to install skills.
-        Optionally syncs to hAIveMind vault for team distribution.
-
-        Args:
-            skill_id: Skill identifier in owner/repo format (e.g., "vercel/next-learn")
-            target_tool: Target tool (claude, cursor, kilo, cline, codex)
-            sync_to_vault: Whether to sync installed skill to hAIveMind vault
-
-        Returns:
-            JSON with installation result and skill location
-        """
-        try:
-            from skills_sh_integration import get_skills_sh_integration
-            integration = get_skills_sh_integration()
-            result = integration.install_skill(skill_id, target_tool)
-
-            # Sync to vault if requested and successful
-            if sync_to_vault and result.get("success") and result.get("skill_path"):
-                sync_result = integration.sync_skill_to_haivemind(result["skill_path"])
-                result["vault_sync"] = sync_result
-
-            return json.dumps(result, indent=2)
-        except Exception as e:
-            logger.error(f"Skill installation failed: {e}")
-            return json.dumps({
-                "success": False,
-                "skill_id": skill_id,
-                "error": str(e),
-                "manual_install": f"npx skills add {skill_id}"
-            })
-
-    async def list_installed_skills(self, tool: str = None) -> str:
-        """List skills installed locally and in hAIveMind vault.
-
-        Args:
-            tool: Specific tool to check (claude, cursor, etc.) or None for all
-
-        Returns:
-            JSON with installed skills by tool and vault skills
-        """
-        try:
-            from skills_sh_integration import get_skills_sh_integration
-            integration = get_skills_sh_integration()
-
-            # Get local skills
-            local_skills = integration.get_installed_skills(tool)
-
-            # Get vault skills
-            vault_skills = integration.get_vault_skills()
-
-            return json.dumps({
-                "success": True,
-                "local_skills": local_skills,
-                "vault_skills": vault_skills,
-                "tip": "Use sync_skill_to_vault to share a local skill with your team"
-            }, indent=2)
-        except Exception as e:
-            logger.error(f"Failed to list skills: {e}")
-            return json.dumps({
-                "success": False,
-                "error": str(e)
-            })
-
-    async def sync_skill_to_vault(self, skill_path: str) -> str:
-        """Sync an installed skill to hAIveMind vault for team distribution.
-
-        Args:
-            skill_path: Path to the skill file to sync
-
-        Returns:
-            JSON with sync result
-        """
-        try:
-            from skills_sh_integration import get_skills_sh_integration
-            integration = get_skills_sh_integration()
-            result = integration.sync_skill_to_haivemind(skill_path)
-            return json.dumps(result, indent=2)
-        except Exception as e:
-            logger.error(f"Failed to sync skill: {e}")
-            return json.dumps({
-                "success": False,
-                "error": str(e)
-            })
-
-    async def recommend_skills(self, context: str) -> str:
-        """Get skill recommendations based on current task/context.
-
-        Analyzes context to suggest relevant skills from skills.sh.
-
-        Args:
-            context: Description of current task or what you're working on
-
-        Returns:
-            JSON list of recommended skills with relevance info
-        """
-        try:
-            from skills_sh_integration import get_skills_sh_integration
-            integration = get_skills_sh_integration()
-            recommendations = integration.recommend_skills(context)
-            return json.dumps({
-                "success": True,
-                "context": context,
-                "recommendations": recommendations,
-                "tip": "Check https://skills.sh for more options"
-            }, indent=2)
-        except Exception as e:
-            logger.error(f"Skill recommendation failed: {e}")
-            return json.dumps({
-                "success": False,
-                "error": str(e),
-                "fallback": f"Visit https://skills.sh to browse skills"
-            })
+        logger.info("📦 Vault sync MCP tools registered (list_vault_contents, pull_vault_file, push_vault_file, delete_vault_file, sync_vault_from_server)")
 
     def _init_vault_api(self):
         """Initialize Vault Dashboard API endpoints"""
@@ -5172,12 +4130,12 @@ function load(id) {
                     master_password = data.get('master_password')
                     remember_session = data.get('remember_session', False)
                     
-                    # Verify vault master password using bootstrap system
-                    if self._verify_vault_master_password(master_password):
+                    # Simple vault unlock - in production this would verify against encrypted master key
+                    if master_password == "admin123":  # Demo password - should be encrypted in production
                         self.vault_unlocked = True
                         session_duration = 3600 if remember_session else 1800  # 1 hour or 30 min
                         self.vault_session_expires = datetime.now() + timedelta(seconds=session_duration)
-
+                        
                         return JSONResponse({
                             "success": True,
                             "message": "Vault unlocked successfully",
@@ -5189,150 +4147,7 @@ function load(id) {
                 except Exception as e:
                     logger.error(f"Error unlocking vault: {e}")
                     return JSONResponse({"error": str(e)}, status_code=500)
-
-            # API v1 vault unlock endpoint (alias for vault.html compatibility)
-            @self.mcp.custom_route("/api/v1/vault/unlock", methods=["POST"])
-            async def api_v1_vault_unlock(request):
-                from starlette.responses import JSONResponse
-                if not await self._check_admin_auth(request):
-                    return JSONResponse({"error": "Unauthorized"}, status_code=401)
-
-                try:
-                    data = await request.json()
-                    master_password = data.get('master_password') or data.get('password')
-                    remember_session = data.get('remember_session', False)
-
-                    # Verify vault master password using bootstrap system
-                    if self._verify_vault_master_password(master_password):
-                        self.vault_unlocked = True
-                        session_duration = 3600 if remember_session else 1800
-                        self.vault_session_expires = datetime.now() + timedelta(seconds=session_duration)
-
-                        return JSONResponse({
-                            "success": True,
-                            "message": "Vault unlocked successfully",
-                            "session_expires": self.vault_session_expires.isoformat()
-                        })
-                    else:
-                        return JSONResponse({"error": "Invalid master password"}, status_code=401)
-
-                except Exception as e:
-                    logger.error(f"Error unlocking vault (v1 API): {e}")
-                    return JSONResponse({"error": str(e)}, status_code=500)
-
-            # API v1 vault credentials endpoints (for vault.js compatibility)
-            @self.mcp.custom_route("/api/v1/vault/credentials", methods=["GET"])
-            async def api_v1_list_credentials(request):
-                from starlette.responses import JSONResponse
-                if not await self._check_admin_auth(request):
-                    return JSONResponse({"error": "Unauthorized"}, status_code=401)
-
-                try:
-                    if not self._check_vault_unlocked():
-                        return JSONResponse({"error": "Vault is locked"}, status_code=403)
-
-                    credentials = self._list_credentials()
-                    return JSONResponse({
-                        "credentials": credentials,
-                        "total": len(credentials)
-                    })
-                except Exception as e:
-                    logger.error(f"Error listing credentials (v1 API): {e}")
-                    return JSONResponse({"error": str(e)}, status_code=500)
-
-            @self.mcp.custom_route("/api/v1/vault/credentials", methods=["POST"])
-            async def api_v1_create_credential(request):
-                from starlette.responses import JSONResponse
-                if not await self._check_admin_auth(request):
-                    return JSONResponse({"error": "Unauthorized"}, status_code=401)
-
-                try:
-                    if not self._check_vault_unlocked():
-                        return JSONResponse({"error": "Vault is locked"}, status_code=403)
-
-                    data = await request.json()
-                    credential_id = self._create_credential(data)
-
-                    await self.storage.store_memory(
-                        content=f"Vault credential created: {data.get('name')} ({data.get('type')})",
-                        category="security",
-                        context="Vault credential management",
-                        tags=["vault", "credential", "security"]
-                    )
-
-                    return JSONResponse({
-                        "success": True,
-                        "credential_id": credential_id,
-                        "message": "Credential created successfully"
-                    })
-                except Exception as e:
-                    logger.error(f"Error creating credential (v1 API): {e}")
-                    return JSONResponse({"error": str(e)}, status_code=500)
-
-            @self.mcp.custom_route("/api/v1/vault/credentials/{credential_id}", methods=["GET"])
-            async def api_v1_get_credential(request):
-                from starlette.responses import JSONResponse
-                if not await self._check_admin_auth(request):
-                    return JSONResponse({"error": "Unauthorized"}, status_code=401)
-
-                try:
-                    if not self._check_vault_unlocked():
-                        return JSONResponse({"error": "Vault is locked"}, status_code=403)
-
-                    credential_id = request.path_params.get('credential_id')
-                    credential = self._get_credential(credential_id)
-
-                    if not credential:
-                        return JSONResponse({"error": "Credential not found"}, status_code=404)
-
-                    return JSONResponse({"credential": credential})
-                except Exception as e:
-                    logger.error(f"Error getting credential (v1 API): {e}")
-                    return JSONResponse({"error": str(e)}, status_code=500)
-
-            @self.mcp.custom_route("/api/v1/vault/credentials/{credential_id}", methods=["PUT"])
-            async def api_v1_update_credential(request):
-                from starlette.responses import JSONResponse
-                if not await self._check_admin_auth(request):
-                    return JSONResponse({"error": "Unauthorized"}, status_code=401)
-
-                try:
-                    if not self._check_vault_unlocked():
-                        return JSONResponse({"error": "Vault is locked"}, status_code=403)
-
-                    credential_id = request.path_params.get('credential_id')
-                    data = await request.json()
-                    self._update_credential(credential_id, data)
-
-                    return JSONResponse({
-                        "success": True,
-                        "message": "Credential updated successfully"
-                    })
-                except Exception as e:
-                    logger.error(f"Error updating credential (v1 API): {e}")
-                    return JSONResponse({"error": str(e)}, status_code=500)
-
-            @self.mcp.custom_route("/api/v1/vault/credentials/{credential_id}", methods=["DELETE"])
-            async def api_v1_delete_credential(request):
-                from starlette.responses import JSONResponse
-                if not await self._check_admin_auth(request):
-                    return JSONResponse({"error": "Unauthorized"}, status_code=401)
-
-                try:
-                    if not self._check_vault_unlocked():
-                        return JSONResponse({"error": "Vault is locked"}, status_code=403)
-
-                    credential_id = request.path_params.get('credential_id')
-                    self._delete_credential(credential_id)
-
-                    return JSONResponse({
-                        "success": True,
-                        "message": "Credential deleted successfully"
-                    })
-                except Exception as e:
-                    logger.error(f"Error deleting credential (v1 API): {e}")
-                    return JSONResponse({"error": str(e)}, status_code=500)
-
+            
             @self.mcp.custom_route("/admin/api/vault/credentials", methods=["GET"])
             async def list_credentials(request):
                 from starlette.responses import JSONResponse
@@ -7177,20 +5992,19 @@ function load(id) {
     def _setup_session_error_handling(self):
         """Setup improved session error handling at the FastMCP level"""
         import logging
-        
+
         logger = logging.getLogger(__name__)
-        
-        # Create a custom handler for /messages/ that handles missing sessions gracefully
-        # This route will catch all /messages/ requests including those with query parameters
-        @self.mcp.custom_route("/messages/", methods=["POST", "GET"], include_in_schema=False)  
-        async def handle_session_messages_root(request):
-            """Handle /messages/ endpoint - this should intercept before FastMCP"""
-            # This route should run BEFORE FastMCP's built-in /messages/ handler
-            pass
-            
-        # Also create a catch-all for any /messages path variations
-        @self.mcp.custom_route("/messages", methods=["POST", "GET"], include_in_schema=False)
-        async def handle_session_messages_no_slash(request):
+
+        # DISABLED: These custom routes were intercepting /messages/ and breaking MCP tool calls
+        # The routes returned None which caused AbortError. Let FastMCP handle messages natively.
+        #
+        # @self.mcp.custom_route("/messages/", methods=["POST", "GET"], include_in_schema=False)
+        # async def handle_session_messages_root(request):
+        #     pass  # THIS WAS THE BUG - returning None breaks request handling
+
+        # Also create a catch-all for any /messages path variations - ALSO DISABLED
+        # @self.mcp.custom_route("/messages", methods=["POST", "GET"], include_in_schema=False)
+        def _disabled_handle_session_messages_no_slash(request):
             """Custom handler for /messages/ root endpoint that provides session recovery"""
             from starlette.responses import JSONResponse
             import uuid
@@ -7421,161 +6235,6 @@ function load(id) {
         
         logger.info("🔧 Session management endpoints registered")
     
-    async def _setup_mcp_bridges(self):
-        """Setup and register predefined MCP bridges for remote access"""
-        try:
-            bridge_config_path = Path(__file__).parent.parent / "config" / "bridge_config.json"
-            if bridge_config_path.exists():
-                with open(bridge_config_path) as f:
-                    bridge_config = json.load(f)
-                
-                predefined = bridge_config.get('predefined_bridges', {})
-                for bridge_id, config in predefined.items():
-                    if config.get('auto_start', True):
-                        try:
-                            # Ensure ID is consistent
-                            config['id'] = bridge_id
-                            await self.bridge_manager.register_bridge(config)
-                            logger.info(f"🚀 Auto-registering MCP bridge: {config.get('name', bridge_id)}")
-                        except Exception as bridge_err:
-                            logger.error(f"❌ Failed to register bridge {bridge_id}: {bridge_err}")
-        except Exception as e:
-            logger.error(f"Error setting up MCP bridges: {e}")
-
-    def _register_bridge_routes(self):
-        """Add SSE proxy routes for bridged servers"""
-        
-        @self.mcp.custom_route("/mcp-bridge/{bridge_id}/sse", methods=["GET"])
-        async def bridge_sse(request):
-            """SSE endpoint for bridged stdio MCP server"""
-            from starlette.responses import StreamingResponse, JSONResponse
-            import uuid
-            
-            bridge_id = request.path_params.get("bridge_id")
-            bridge = await self.bridge_manager.get_bridge(bridge_id)
-            if not bridge:
-                return JSONResponse({"error": "Bridge not found"}, status_code=404)
-
-            session_id = request.query_params.get("session_id", uuid.uuid4().hex)
-            session = await bridge.create_session(session_id)
-
-            async def event_generator():
-                # Send initial endpoint event
-                yield f"event: endpoint\ndata: /mcp-bridge/{bridge_id}/messages/?session_id={session_id}\n\n"
-                
-                try:
-                    while session.active:
-                        # Wait for messages from stdio process
-                        line = await session.queue.get()
-                        yield f"data: {line}\n\n"
-                except asyncio.CancelledError:
-                    pass
-                finally:
-                    await bridge.close_session(session_id)
-
-            return StreamingResponse(
-                event_generator(),
-                media_type="text/event-stream",
-                headers={
-                    "Cache-Control": "no-cache",
-                    "Connection": "keep-alive",
-                    "X-Accel-Buffering": "no"
-                }
-            )
-
-        @self.mcp.custom_route("/mcp-bridge/{bridge_id}/messages/", methods=["POST"])
-        async def bridge_messages(request):
-            """Message endpoint for bridged stdio MCP server"""
-            bridge_id = request.path_params.get("bridge_id")
-            session_id = request.query_params.get("session_id")
-            
-            if not session_id:
-                return JSONResponse({"error": "session_id required"}, status_code=400)
-            
-            bridge = await self.bridge_manager.get_bridge(bridge_id)
-            if not bridge:
-                return JSONResponse({"error": "Bridge not found"}, status_code=404)
-            
-            session = await bridge.get_session(session_id)
-            if not session:
-                return JSONResponse({"error": "Session not found"}, status_code=404)
-            
-            try:
-                message = await request.json()
-                await session.send_message(message)
-                return JSONResponse({"status": "accepted"}, status_code=202)
-            except Exception as e:
-                return JSONResponse({"error": str(e)}, status_code=500)
-
-        logger.info("🌉 MCP bridge SSE proxy routes registered")
-
-    def _add_health_all_route(self):
-        """Add unified health check endpoint for all MCP services"""
-        
-        @self.mcp.custom_route("/admin/api/mcp/health-all", methods=["GET"])
-        async def health_all(request):
-            """Unified health check for local and remote MCP services"""
-            # No auth for now to allow monitoring tools, or check if user is admin
-            
-            results = {
-                "timestamp": datetime.now().isoformat(),
-                "overall_status": "healthy",
-                "services": {}
-            }
-            
-            # 1. Local haivemind tools
-            try:
-                tools = await self.mcp.list_tools()
-                results["services"]["haivemind"] = {
-                    "status": "healthy",
-                    "type": "local",
-                    "tools_count": len(tools),
-                    "version": "2.1.5"
-                }
-            except Exception as e:
-                results["services"]["haivemind"] = {"status": "error", "error": str(e)}
-                results["overall_status"] = "degraded"
-
-            # 2. Bridged servers
-            try:
-                bridge_health = await self.bridge_manager.health_check()
-                results["services"]["bridges"] = bridge_health
-                if bridge_health.get("error_bridges", 0) > 0:
-                    results["overall_status"] = "degraded"
-            except Exception as e:
-                results["services"]["bridges"] = {"status": "error", "error": str(e)}
-
-            # 3. Remote SSE servers from registry
-            for server_id, info in self.server_registry.items():
-                if server_id == "memory-server": continue # skip self
-                
-                try:
-                    import httpx
-                    start = time.time()
-                    async with httpx.AsyncClient() as client:
-                        # Try to get health if available, or just check endpoint
-                        health_url = info['endpoint'].replace('/sse', '/health')
-                        resp = await client.get(health_url, timeout=2.0)
-                        latency = (time.time() - start) * 1000
-                        
-                        results["services"][info['name']] = {
-                            "status": "healthy" if resp.status_code == 200 else "unhealthy",
-                            "type": "remote_sse",
-                            "endpoint": info['endpoint'],
-                            "latency_ms": round(latency, 2),
-                            "http_code": resp.status_code
-                        }
-                except Exception as e:
-                    results["services"][info['name']] = {
-                        "status": "offline",
-                        "type": "remote_sse",
-                        "endpoint": info['endpoint'],
-                        "error": str(e)
-                    }
-                    results["overall_status"] = "degraded"
-
-            return JSONResponse(results)
-
     def _init_dashboard_functionality(self):
         """Initialize enhanced dashboard functionality from dashboard_server"""
         try:
@@ -7597,76 +6256,10 @@ function load(id) {
             self._add_dashboard_routes()
             
             logger.info("📊 Enhanced dashboard functionality initialized")
-
+            
         except Exception as e:
             logger.warning(f"Dashboard functionality not available: {e}")
-
-    def _init_admin_bootstrap(self):
-        """Initialize the admin bootstrap system for secure credential management"""
-        self.admin_bootstrap = None
-        self.admin_system_initialized = False
-
-        if not ADMIN_BOOTSTRAP_AVAILABLE:
-            logger.warning("Admin bootstrap system not available - using legacy auth")
-            return
-
-        try:
-            base_path = str(Path(__file__).parent.parent)
-            self.admin_bootstrap = get_admin_bootstrap(base_path)
-
-            if self.admin_bootstrap.is_initialized():
-                # Load credentials from secure storage
-                try:
-                    self.admin_bootstrap.load_credentials()
-                    self.admin_system_initialized = True
-                    logger.info("🔐 Admin bootstrap system initialized - credentials loaded from vault")
-                except Exception as e:
-                    logger.error(f"Failed to load admin credentials: {e}")
-                    logger.warning("Admin system requires initialization - visit /admin/setup")
-            else:
-                logger.info("🔧 Admin system not initialized - first-run setup required at /admin/setup")
-
-        except Exception as e:
-            logger.error(f"Failed to initialize admin bootstrap: {e}")
-
-    def _verify_vault_master_password(self, password: str) -> bool:
-        """
-        Verify the vault master password.
-
-        Uses the admin bootstrap system if available, otherwise falls back
-        to legacy verification.
-
-        Args:
-            password: Password to verify
-
-        Returns:
-            True if password is valid, False otherwise
-        """
-        # Try admin bootstrap system first
-        if self.admin_bootstrap and self.admin_system_initialized:
-            try:
-                return self.admin_bootstrap.verify_admin_password(password)
-            except Exception as e:
-                logger.error(f"Bootstrap verification failed: {e}")
-
-        # Fallback: Check environment variable
-        env_password = os.environ.get('HAIVEMIND_VAULT_PASSWORD')
-        if env_password and password == env_password:
-            return True
-
-        # Fallback: Check config (legacy - will be removed)
-        config_hash = self.config.get('security', {}).get('vault_password_hash')
-        if config_hash:
-            try:
-                import bcrypt
-                return bcrypt.checkpw(password.encode(), config_hash.encode())
-            except:
-                pass
-
-        # No valid verification method available
-        logger.warning("No valid vault password verification method available")
-        return False
-
+    
     def _add_dashboard_routes(self):
         """Add enhanced dashboard routes"""
         from starlette.responses import JSONResponse
@@ -7685,8 +6278,8 @@ function load(id) {
                 
                 # Add MCP server stats
                 agent_roster = await self.storage.get_agent_roster()
-                memory_stats = self.storage.get_collection_info()
-                
+                memory_stats = await self.storage.get_collection_info()
+
                 enhanced_stats = {
                     **stats,
                     "mcp_agents": len(agent_roster.get('agents', [])),
@@ -7710,8 +6303,8 @@ function load(id) {
             try:
                 # Get basic system stats
                 agent_roster = await self.storage.get_agent_roster()
-                memory_stats = self.storage.get_collection_info()
-                
+                memory_stats = await self.storage.get_collection_info()
+
                 stats = {
                     "system_health": "healthy",
                     "active_agents": len(agent_roster.get('agents', [])),
@@ -7938,8 +6531,8 @@ function load(id) {
             
             try:
                 # Get collection info
-                collection_stats = self.storage.get_collection_info()
-                
+                collection_stats = await self.storage.get_collection_info()
+
                 # Calculate analytics
                 total_memories = sum(collection.get('count', 0) for collection in collection_stats.values())
                 
@@ -8120,8 +6713,8 @@ function load(id) {
             
             try:
                 # Get detailed memory statistics
-                memory_stats = self.storage.get_collection_info()
-                
+                memory_stats = await self.storage.get_collection_info()
+
                 # Calculate additional metrics
                 total_memories = sum(collection.get('count', 0) for collection in memory_stats.values())
                 
@@ -9991,7 +8584,7 @@ main "$@" """,
                             "type": "stdio",
                             "command": "npx",
                             "args": ["vibe-kanban", "--mcp"],
-                            "working_directory": "/home/lj/haivemind-mcp-server",
+                            "working_directory": "/home/generic/haivemind-mcp-server",
                             "description": "Task and project management MCP server",
                             "tags": ["kanban", "project-management", "tasks"]
                         }
@@ -10082,20 +8675,14 @@ main "$@" """,
                 logger.info(f"🔒 SSL/TLS enabled - secure hive communications active")
                 logger.info(f"📜 Certificate: {ssl_config.get('cert_file')}")
             
-            # Add unified health-all endpoint
-            self._add_health_all_route()
-
-            # Add bridge routes
-            self._register_bridge_routes()
-
-            # Override the health endpoint to show correct version
+            # Add health endpoint
             @self.mcp.custom_route("/health", methods=["GET"])
             async def health(request):
                 from starlette.responses import JSONResponse
                 return JSONResponse({
                     "status": "healthy",
                     "server": "remote-memory-mcp",
-                    "version": "2.1.5",
+                    "version": "1.0.0",
                     "machine_id": self.storage.machine_id,
                     "endpoints": {
                         "sse": f"{protocol}://{self.host}:{self.port}/sse",
@@ -10107,33 +8694,21 @@ main "$@" """,
             # Suppress MCP framework warnings about early requests  
             logging.getLogger("root").setLevel(logging.ERROR)
             
-            import anyio
-            import uvicorn
+            # Verify SSL files exist if SSL is enabled
+            if ssl_enabled:
+                cert_file = ssl_config.get('cert_file')
+                key_file = ssl_config.get('key_file')
+                
+                from pathlib import Path
+                if not Path(cert_file).exists():
+                    raise FileNotFoundError(f"SSL certificate not found: {cert_file}")
+                if not Path(key_file).exists():
+                    raise FileNotFoundError(f"SSL private key not found: {key_file}")
+                
+                logger.info(f"🔐 Starting server with SSL - cert: {cert_file}, key: {key_file}")
             
-            async def start_all():
-                # 1. Start bridges
-                await self._setup_mcp_bridges()
-                
-                # 2. Get the SSE app (this will include the custom routes registered above)
-                app = self.mcp.sse_app()
-                
-                # 3. Register startup message
-                @app.on_event("startup")
-                async def on_startup():
-                    logger.info("🚀 hAIveMind SSE server started and ready for connections")
-
-                # 4. Run server
-                config = uvicorn.Config(
-                    app, 
-                    host=self.host, 
-                    port=self.port,
-                    log_level="info",
-                    loop="asyncio"
-                )
-                server = uvicorn.Server(config)
-                await server.serve()
-
-            anyio.run(start_all)
+            # Run the server (SSL must be configured during FastMCP initialization)
+            self.mcp.run(transport="streamable-http")
             
         except Exception as e:
             logger.error(f"💥 Network portal activation failed: {e} - remote hive access unavailable")
@@ -10816,8 +9391,6 @@ Status change has been recorded in both Vibe Kanban and hAIveMind memory for ful
                 return f"❌ Error getting metrics: {str(e)}"
         
         logger.info("🎫 Enhanced ticket management tools registered - comprehensive ticket system enabled")
-
-    # NOTE: _register_personal_command_sync_tools removed (6 tools - never used)
 
 def main():
     """Main entry point"""

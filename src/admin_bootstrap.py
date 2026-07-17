@@ -190,10 +190,32 @@ class AdminBootstrap:
         # Store bootstrap key with restricted permissions
         self._store_bootstrap_key(bootstrap_key)
 
+        # Also sync password hash to config.json for fallback/legacy support
+        config_synced = False
+        try:
+            config_path = self.base_path / "config" / "config.json"
+            if config_path.exists():
+                with open(config_path, 'r') as f:
+                    config = json.load(f)
+
+                config.setdefault("security", {})
+                # Store password hash as string for config.json
+                config["security"]["admin_password_hash"] = admin_password_hash.decode() if isinstance(admin_password_hash, bytes) else admin_password_hash
+                config["security"]["admin_username"] = admin_username
+
+                with open(config_path, 'w') as f:
+                    json.dump(config, f, indent=2)
+
+                config_synced = True
+                logger.info("Admin credentials synced to config.json for fallback support")
+        except Exception as e:
+            logger.warning(f"Failed to sync to config.json: {e}")
+
         # Log the initialization
         self._audit_log("system_initialized", "bootstrap", {
             "admin_username": admin_username,
-            "credentials_count": len(credentials)
+            "credentials_count": len(credentials),
+            "config_synced": config_synced
         })
 
         self._initialized = True
@@ -209,6 +231,7 @@ class AdminBootstrap:
                 "agent_token": agent_token,
             },
             "bootstrap_key": bootstrap_key.hex(),
+            "config_synced": config_synced,
             "instructions": [
                 "1. Save the admin password securely - it cannot be recovered",
                 "2. Store the bootstrap_key in a secure location for disaster recovery",
@@ -437,13 +460,16 @@ class AdminBootstrap:
             "message": "Credential rotated successfully. Save the new value!"
         }
 
-    def reset_admin_password(self, new_password: str = None, reset_by: str = "admin") -> Dict[str, Any]:
+    def reset_admin_password(self, new_password: str = None, reset_by: str = "admin",
+                             config_path: str = None, sync_to_config: bool = True) -> Dict[str, Any]:
         """
-        Reset the admin password.
+        Reset the admin password - syncs to BOTH encrypted DB and config.json.
 
         Args:
             new_password: New password (generated if not provided)
             reset_by: Who is performing the reset
+            config_path: Path to config.json (auto-detected if not provided)
+            sync_to_config: Whether to also update config.json (default: True)
 
         Returns:
             Dictionary with new password (shown once)
@@ -461,10 +487,37 @@ class AdminBootstrap:
         else:
             new_hash = hashlib.sha256(new_password.encode()).digest()
 
-        # Store new hash
+        # 1. Store in encrypted database (primary)
         self._store_encrypted_credential("admin/password_hash", new_hash, bootstrap_key)
 
-        self._audit_log("admin_password_reset", reset_by, {})
+        # 2. ALSO update config.json (fallback/legacy) for sync
+        config_synced = False
+        if sync_to_config:
+            try:
+                if config_path is None:
+                    config_path = self.base_path / "config" / "config.json"
+                else:
+                    config_path = Path(config_path)
+
+                if config_path.exists():
+                    with open(config_path, 'r') as f:
+                        config = json.load(f)
+
+                    config.setdefault("security", {})
+                    # Store as string for config.json (bcrypt hashes are bytes)
+                    config["security"]["admin_password_hash"] = new_hash.decode() if isinstance(new_hash, bytes) else new_hash
+
+                    with open(config_path, 'w') as f:
+                        json.dump(config, f, indent=2)
+
+                    config_synced = True
+                    logger.info(f"Admin password synced to config.json at {config_path}")
+            except Exception as e:
+                logger.warning(f"Failed to sync password to config.json: {e}")
+
+        self._audit_log("admin_password_reset", reset_by, {
+            "config_synced": config_synced
+        })
 
         # Clear cached credentials
         self._credentials = None
@@ -472,6 +525,7 @@ class AdminBootstrap:
         return {
             "status": "reset",
             "new_password": new_password,
+            "config_synced": config_synced,
             "message": "Admin password reset successfully. Save the new password!"
         }
 

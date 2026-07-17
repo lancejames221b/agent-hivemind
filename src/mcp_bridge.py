@@ -78,24 +78,11 @@ class MCPServerBridge:
             raise
     
     async def _start_stdio_bridge(self):
-        """Start bridge for stdio-based MCP server"""
-        if not self.command:
-            raise ValueError("Command required for stdio bridge")
-        
-        # Start the local MCP server process
-        cmd = [self.command] + self.args if isinstance(self.command, str) else self.command + self.args
-        
-        self.process = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            cwd=self.working_directory,
-            env={**os.environ, **self.env}
-        )
-        
-        # Start background task to handle stdio communication
-        asyncio.create_task(self._handle_stdio_communication())
+        """Start bridge for stdio-based MCP server - DISABLED: Use SSE only"""
+        # STDIO SPAWNING DISABLED - hAIveMind uses SSE transport exclusively
+        # This prevents multiple competing processes from being spawned
+        logger.warning(f"STDIO bridge disabled for {self.server_id} - use SSE transport instead")
+        raise ValueError("STDIO bridge is disabled. Configure haivemind with SSE transport: http://localhost:8900/sse")
         
     async def _start_http_bridge(self):
         """Start bridge for HTTP-based MCP server"""
@@ -286,34 +273,11 @@ class MCPBridgeManager:
         ]
         
     async def discover_local_servers(self) -> List[Dict[str, Any]]:
-        """Discover local MCP servers from configuration files"""
-        discovered = []
-        
-        for config_path in self.discovery_paths:
-            if config_path.exists():
-                try:
-                    with open(config_path, 'r') as f:
-                        config = json.load(f)
-                    
-                    # Handle different configuration formats
-                    servers = config.get('mcpServers', {})
-                    if not servers and 'servers' in config:
-                        servers = config['servers']
-                    
-                    for server_name, server_config in servers.items():
-                        discovered.append({
-                            "name": server_name,
-                            "config_file": str(config_path),
-                            "command": server_config.get('command'),
-                            "args": server_config.get('args', []),
-                            "env": server_config.get('env', {}),
-                            "type": self._detect_server_type(server_config)
-                        })
-                        
-                except Exception as e:
-                    logger.warning(f"Error reading config file {config_path}: {str(e)}")
-        
-        return discovered
+        """Discover local MCP servers from configuration files - STDIO DISABLED"""
+        # STDIO DISCOVERY DISABLED - hAIveMind uses SSE transport exclusively
+        # This prevents automatic spawning of stdio processes
+        logger.info("Local server discovery disabled - use SSE transport for hAIveMind")
+        return []  # Return empty to prevent stdio server spawning
     
     def _detect_server_type(self, server_config: Dict[str, Any]) -> str:
         """Detect the type of MCP server (stdio, http, sse)"""
