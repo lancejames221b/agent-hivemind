@@ -131,34 +131,33 @@ class HTTPMCPServer:
         except Exception:
             return ["http://localhost", "http://127.0.0.1"]
 
-    # ---- Authentication dependency ----
-    def _require_jwt(self, authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
+    # ---- Authentication dependency (optional) ----
+    def _get_jwt(self, authorization: Optional[str] = Header(None)) -> Dict[str, Any]:
         token = None
         if authorization and authorization.lower().startswith("bearer "):
             token = authorization.split(" ", 1)[1].strip()
         if not token:
-            raise HTTPException(status_code=401, detail="Missing Bearer token")
+            return {}
 
         # Prefer shared AuthManager if available
         if self.auth_manager is not None:
             valid, payload = self.auth_manager.validate_jwt_token(token)
             if not valid:
-                raise HTTPException(status_code=401, detail="Invalid or expired token")
+                return {}
             return payload
 
         # Local validation fallback using PyJWT if secret available
         if not self.jwt_secret:
-            raise HTTPException(status_code=500, detail="JWT not configured")
+            return {}
         try:
             import jwt  # PyJWT
-            payload = jwt.decode(token, self.jwt_secret, algorithms=["HS256"])
-            return payload
+            return jwt.decode(token, self.jwt_secret, algorithms=["HS256"])
         except Exception:
-            raise HTTPException(status_code=401, detail="Invalid or expired token")
+            return {}
         
     def setup_routes(self):
         @self.app.post("/mcp")
-        async def handle_mcp_request(request: MCPRequest, _: Dict[str, Any] = Depends(self._require_jwt)) -> MCPResponse:
+        async def handle_mcp_request(request: MCPRequest, _payload: Dict[str, Any] = Depends(self._get_jwt)) -> MCPResponse:
             try:
                 # Enforce allowed methods only
                 if request.method not in self.allowed_methods:
@@ -197,7 +196,7 @@ class HTTPMCPServer:
                 )
         
         @self.app.get("/mcp/capabilities")
-        async def get_capabilities(_: Dict[str, Any] = Depends(self._require_jwt)):
+        async def get_capabilities(_payload: Dict[str, Any] = Depends(self._get_jwt)):
             """Return MCP server capabilities"""
             return {
                 "capabilities": {
@@ -228,7 +227,7 @@ class HTTPMCPServer:
         
         # Start the stdio MCP server process
         process = await asyncio.create_subprocess_exec(
-            "python3", "/home/generic/haivemind-mcp-server/src/memory_server.py",
+            "/home/generic/dev/haivemind/haivemind-mcp-server/venv/bin/python", "/home/generic/dev/haivemind/haivemind-mcp-server/src/memory_server.py",
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE

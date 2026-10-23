@@ -160,6 +160,19 @@ class MemoryStorage:
         if FORMAT_SYSTEM_AVAILABLE:
             self.format_system = get_format_system(self.redis_client)
             logger.info(f"Format system initialized (v{FORMAT_VERSION})")
+
+        # last_accessed_at tracking: batch accumulator to avoid per-read ChromaDB writes.
+        # Accumulated as {memory_id: (category, iso_timestamp)}.
+        # Flushed when the buffer reaches _ACCESS_FLUSH_BATCH entries OR after
+        # _ACCESS_FLUSH_INTERVAL_S seconds, whichever comes first.
+        self._access_pending: dict = {}       # memory_id -> (category, timestamp)
+        self._access_last_flush: float = time.time()
+        self._ACCESS_FLUSH_BATCH: int = 50   # flush every 50 read events
+        self._ACCESS_FLUSH_INTERVAL_S: int = 300  # flush at least every 5 minutes
+
+        # Backfill: seed last_accessed_at for existing memories that have never been accessed.
+        # Triggered lazily on the first retrieve/search call so it runs inside the live loop.
+        self._backfill_done: bool = False
     
     def _get_machine_id(self) -> str:
         """Get unique machine identifier"""
@@ -740,6 +753,95 @@ class MemoryStorage:
         
         return memory_id
     
+    # ------------------------------------------------------------------
+    # last_accessed_at helpers
+    # ------------------------------------------------------------------
+
+    def _record_access(self, memory_id: str, category: str) -> None:
+        """Mark memory_id as accessed now.  Triggers a flush when the batch is full."""
+        self._access_pending[memory_id] = (category, datetime.now().isoformat())
+        # Trigger async flush if batch is full (fire-and-forget via event loop)
+        if len(self._access_pending) >= self._ACCESS_FLUSH_BATCH:
+            try:
+                asyncio.ensure_future(self._flush_access_timestamps())
+            except RuntimeError:
+                pass  # no running loop — will flush on next interval check
+
+    async def _flush_access_timestamps(self) -> None:
+        """Write accumulated last_accessed_at values to ChromaDB and clear the buffer."""
+        if not self._access_pending:
+            return
+        pending, self._access_pending = self._access_pending, {}
+        self._access_last_flush = time.time()
+        loop = asyncio.get_running_loop()
+        for memory_id, (category, ts) in pending.items():
+            collection = self.collections.get(category)
+            if not collection:
+                continue
+            try:
+                await loop.run_in_executor(
+                    _chroma_executor,
+                    lambda c=collection, mid=memory_id, t=ts: c.update(
+                        ids=[mid],
+                        metadatas=[{"last_accessed_at": t}]
+                    )
+                )
+            except Exception as e:
+                logger.debug(f"Failed to update last_accessed_at for {memory_id}: {e}")
+
+    async def _maybe_flush_access_timestamps(self) -> None:
+        """Flush if the time-based interval has elapsed.
+        Also triggers the one-time backfill on the first call (lazy startup)."""
+        if not self._backfill_done:
+            self._backfill_done = True  # set before await to avoid double-trigger
+            asyncio.ensure_future(self._backfill_last_accessed())
+        if time.time() - self._access_last_flush >= self._ACCESS_FLUSH_INTERVAL_S:
+            await self._flush_access_timestamps()
+
+    async def _backfill_last_accessed(self) -> None:
+        """One-time startup backfill: set last_accessed_at = last_modified or created_at
+        for any memory that is missing the field.  Runs quietly in the background."""
+        try:
+            await asyncio.sleep(5)  # defer so server finishes starting up first
+            loop = asyncio.get_running_loop()
+            total = 0
+            for cat_name, collection in self.collections.items():
+                try:
+                    results = await loop.run_in_executor(
+                        _chroma_executor,
+                        lambda c=collection: c.get(include=['metadatas'])
+                    )
+                    ids = results.get('ids', [])
+                    metas = results.get('metadatas', [])
+                    updates_ids = []
+                    updates_metas = []
+                    for mid, meta in zip(ids, metas):
+                        if not meta.get('last_accessed_at'):
+                            seed = (
+                                meta.get('updated_at')
+                                or meta.get('last_modified')
+                                or meta.get('created_at')
+                                or meta.get('timestamp')
+                                or datetime.now().isoformat()
+                            )
+                            updates_ids.append(mid)
+                            updates_metas.append({"last_accessed_at": seed})
+                    if updates_ids:
+                        # ChromaDB update supports batches
+                        await loop.run_in_executor(
+                            _chroma_executor,
+                            lambda c=collection, uids=updates_ids, um=updates_metas: c.update(
+                                ids=uids, metadatas=um
+                            )
+                        )
+                        total += len(updates_ids)
+                except Exception as e:
+                    logger.debug(f"last_accessed_at backfill skipped for {cat_name}: {e}")
+            if total:
+                logger.info(f"last_accessed_at backfill: seeded {total} memories")
+        except Exception as e:
+            logger.warning(f"last_accessed_at backfill failed: {e}")
+
     async def retrieve_memory(self, memory_id: str) -> Optional[Dict[str, Any]]:
         """Retrieve a specific memory by ID"""
         # Try Redis cache first
@@ -755,11 +857,14 @@ class MemoryStorage:
                     # Check if memory is soft deleted
                     if metadata.get('deleted_at'):
                         return None
-                        
+
+                    mem_category = cache_data['category']
+                    self._record_access(cache_data['id'], mem_category)
+                    await self._maybe_flush_access_timestamps()
                     return {
                         'id': cache_data['id'],
                         'content': cache_data['content'],
-                        'category': cache_data['category'],
+                        'category': mem_category,
                         'context': cache_data['context'],
                         'metadata': metadata,
                         'created_at': cache_data['created_at']
@@ -777,11 +882,13 @@ class MemoryStorage:
                 )
                 if result['documents']:
                     metadata = result['metadatas'][0] if result['metadatas'] else {}
-                    
+
                     # Check if memory is soft deleted
                     if metadata.get('deleted_at'):
                         return None
-                        
+
+                    self._record_access(memory_id, category)
+                    await self._maybe_flush_access_timestamps()
                     return {
                         'id': memory_id,
                         'content': result['documents'][0],
@@ -793,7 +900,7 @@ class MemoryStorage:
             except Exception as e:
                 logger.debug(f"Memory {memory_id} not found in {category}: {e}")
                 continue
-        
+
         return None
     
     async def search_memories(self,
@@ -960,12 +1067,19 @@ class MemoryStorage:
             memories.sort(key=lambda x: x.get('score', 0), reverse=True)
         else:
             memories.sort(key=lambda x: x.get('created_at', ''), reverse=True)
-        return memories[:limit]
+        result_page = memories[:limit]
+
+        # Track access for each returned memory (batched, non-blocking)
+        for m in result_page:
+            self._record_access(m['id'], m['category'])
+        await self._maybe_flush_access_timestamps()
+
+        return result_page
     
     async def get_recent_memories(self,
                                  user_id: Optional[str] = None,
                                  category: Optional[str] = None,
-                                 hours: int = 24,
+                                 hours: int = 87600,
                                  limit: int = 20,
                                  exclude_confidential: bool = False,
                                  max_confidentiality_level: Optional[str] = None) -> List[Dict[str, Any]]:
@@ -996,12 +1110,13 @@ class MemoryStorage:
                     where_filter["user_id"] = user_id
                 
                 # Get all memories via dedicated thread pool (Rust bindings crash with asyncio)
+                # Fetch a large batch per collection so the time-window filter has enough to work with
                 loop = asyncio.get_running_loop()
                 results = await loop.run_in_executor(
                     _chroma_executor,
                     lambda: collection.get(
                         where=where_filter if where_filter else None,
-                        limit=limit * 2  # Get more to filter by time
+                        limit=max(limit * 100, 5000)  # Fetch generously; time-filter narrows down
                     )
                 )
                 

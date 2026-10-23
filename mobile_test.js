@@ -35,7 +35,7 @@ async function testMobileLogin() {
         await page.goto('http://localhost:8900/admin/login.html', { waitUntil: 'networkidle2' });
         
         // Take screenshot
-        await page.screenshot({ path: '/home/lj/memory-mcp/mobile-login-before.png', fullPage: true });
+        await page.screenshot({ path: '/home/generic/memory-mcp/mobile-login-before.png', fullPage: true });
         console.log('📸 Screenshot saved: mobile-login-before.png');
         
         // Fill login form
@@ -44,7 +44,7 @@ async function testMobileLogin() {
         await page.type('#password', 'admin123');
         
         // Take screenshot before clicking
-        await page.screenshot({ path: '/home/lj/memory-mcp/mobile-login-filled.png', fullPage: true });
+        await page.screenshot({ path: '/home/generic/memory-mcp/mobile-login-filled.png', fullPage: true });
         console.log('📸 Screenshot saved: mobile-login-filled.png');
         
         // Click login button
@@ -64,7 +64,7 @@ async function testMobileLogin() {
         console.log('🌐 Current URL:', currentUrl);
         
         // Take final screenshot
-        await page.screenshot({ path: '/home/lj/memory-mcp/mobile-login-after.png', fullPage: true });
+        await page.screenshot({ path: '/home/generic/memory-mcp/mobile-login-after.png', fullPage: true });
         console.log('📸 Screenshot saved: mobile-login-after.png');
         
         // Check if login was successful
@@ -88,7 +88,7 @@ async function testMobileLogin() {
         
     } catch (error) {
         console.error('🚨 Test failed:', error.message);
-        await page.screenshot({ path: '/home/lj/memory-mcp/mobile-error.png', fullPage: true });
+        await page.screenshot({ path: '/home/generic/memory-mcp/mobile-error.png', fullPage: true });
     } finally {
         await browser.close();
         console.log('🔚 Test completed');

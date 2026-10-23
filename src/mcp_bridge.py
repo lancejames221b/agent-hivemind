@@ -217,7 +217,24 @@ class MCPServerBridge:
             async with session.post(url, json=request_data) as response:
                 if response.status != 200:
                     raise Exception(f"HTTP request failed: {response.status}")
-                return await response.json()
+                return await self._parse_http_response(response)
+
+    async def _parse_http_response(self, response: aiohttp.ClientResponse) -> Dict[str, Any]:
+        """Parse JSON-RPC responses from direct JSON or SSE transports."""
+        content_type = response.headers.get("content-type", "")
+        if "text/event-stream" not in content_type:
+            return await response.json()
+
+        text = await response.text()
+        data_lines = []
+        for line in text.splitlines():
+            if line.startswith("data:"):
+                data_lines.append(line.removeprefix("data:").strip())
+
+        if not data_lines:
+            raise ValueError("SSE response did not contain a data payload")
+
+        return json.loads("".join(data_lines))
     
     async def stop_bridge(self):
         """Stop the bridge connection"""

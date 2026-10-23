@@ -112,6 +112,7 @@ class MemorySyncService:
         self.redis_client = None
         self.known_machines: Set[str] = set()
         self.vector_clock: Dict[str, int] = {self.machine_id: 0}
+        self._chroma_client = None
         
         # Initialize Redis
         self._init_redis()
@@ -120,6 +121,30 @@ class MemorySyncService:
         if config.get('sync', {}).get('discovery', {}).get('tailscale_enabled'):
             asyncio.create_task(self._discover_machines())
     
+    def _get_chroma_client(self):
+        """Get (or lazily create) the shared ChromaDB client.
+
+        chromadb.PersistentClient is a singleton-per-path by design: each
+        construction opens a new SQLite connection, loads every HNSW index into
+        RAM, and registers itself in ChromaDB's internal
+        SharedSystemClient._identifier_to_system map. That map holds a hard
+        reference forever, so constructing one per call leaks unboundedly and
+        the process is eventually OOM-killed. Construct once, reuse.
+        """
+        if self._chroma_client is None:
+            import chromadb
+            from chromadb.config import Settings
+
+            chroma_config = self.config['storage']['chromadb']
+            self._chroma_client = chromadb.PersistentClient(
+                path=chroma_config['path'],
+                settings=Settings(
+                    anonymized_telemetry=chroma_config.get('anonymized_telemetry', False),
+                    allow_reset=True
+                )
+            )
+        return self._chroma_client
+
     def _get_machine_id(self) -> str:
         """Get unique machine identifier"""
         try:
@@ -205,19 +230,8 @@ class MemorySyncService:
     async def _get_local_memories_for_sync(self) -> List[Dict[str, Any]]:
         """Get local memories that need to be synced"""
         try:
-            # Import ChromaDB here to avoid circular imports
-            import chromadb
-            from chromadb.config import Settings
-            
-            # Connect to local ChromaDB
-            chroma_config = self.config['storage']['chromadb']
-            client = chromadb.PersistentClient(
-                path=chroma_config['path'],
-                settings=Settings(
-                    anonymized_telemetry=chroma_config.get('anonymized_telemetry', False),
-                    allow_reset=True
-                )
-            )
+            # Reuse the shared ChromaDB client (see _get_chroma_client)
+            client = self._get_chroma_client()
             
             memories = []
             categories = self.config['memory']['categories']
@@ -297,19 +311,8 @@ class MemorySyncService:
     async def _merge_remote_memories(self, remote_memories: List[Dict[str, Any]]):
         """Merge remote memories into local ChromaDB collections"""
         try:
-            # Import ChromaDB here to avoid circular imports
-            import chromadb
-            from chromadb.config import Settings
-            
-            # Connect to local ChromaDB
-            chroma_config = self.config['storage']['chromadb']
-            client = chromadb.PersistentClient(
-                path=chroma_config['path'],
-                settings=Settings(
-                    anonymized_telemetry=chroma_config.get('anonymized_telemetry', False),
-                    allow_reset=True
-                )
-            )
+            # Reuse the shared ChromaDB client (see _get_chroma_client)
+            client = self._get_chroma_client()
             
             # Group memories by category, filtering out confidential/pii
             memories_by_category = {}

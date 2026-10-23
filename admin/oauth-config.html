@@ -1,0 +1,519 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>hAIveMind Admin - OAuth Configuration</title>
+    <link rel="stylesheet" href="/admin/static/admin.css">
+    <style>
+        .oauth-section {
+            margin-bottom: 20px;
+            padding: 15px;
+            background: rgba(0, 255, 0, 0.05);
+            border-radius: 8px;
+            border: 1px solid rgba(0, 255, 0, 0.2);
+        }
+        .oauth-section h3 {
+            margin-top: 0;
+            color: #00ff00;
+            border-bottom: 1px solid rgba(0, 255, 0, 0.3);
+            padding-bottom: 10px;
+        }
+        .toggle-switch {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            margin-bottom: 15px;
+        }
+        .toggle-switch input[type="checkbox"] {
+            width: 50px;
+            height: 25px;
+        }
+        .toggle-label {
+            font-weight: bold;
+            color: #00ff00;
+        }
+        .status-indicator {
+            display: inline-block;
+            width: 10px;
+            height: 10px;
+            border-radius: 50%;
+            margin-right: 8px;
+        }
+        .status-enabled { background: #00ff00; }
+        .status-disabled { background: #ff4444; }
+        .client-table {
+            width: 100%;
+            border-collapse: collapse;
+            margin-top: 10px;
+        }
+        .client-table th, .client-table td {
+            padding: 10px;
+            text-align: left;
+            border-bottom: 1px solid rgba(0, 255, 0, 0.2);
+        }
+        .client-table th {
+            background: rgba(0, 255, 0, 0.1);
+            color: #00ff00;
+        }
+        .client-table td {
+            color: #ddd;
+        }
+        .btn-small {
+            padding: 5px 10px;
+            font-size: 12px;
+        }
+        .btn-danger {
+            background: #ff4444;
+            border-color: #ff4444;
+        }
+        .btn-danger:hover {
+            background: #cc3333;
+        }
+        .scopes-list {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 5px;
+        }
+        .scope-tag {
+            background: rgba(0, 255, 0, 0.2);
+            padding: 2px 8px;
+            border-radius: 4px;
+            font-size: 11px;
+            color: #00ff00;
+        }
+        .form-row {
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 15px;
+        }
+        .modal {
+            display: none;
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            background: rgba(0, 0, 0, 0.8);
+            z-index: 1000;
+            align-items: center;
+            justify-content: center;
+        }
+        .modal.active { display: flex; }
+        .modal-content {
+            background: #1a1a1a;
+            padding: 25px;
+            border-radius: 10px;
+            border: 1px solid #00ff00;
+            max-width: 500px;
+            width: 90%;
+        }
+        .modal-content h3 {
+            margin-top: 0;
+            color: #00ff00;
+        }
+        .secret-display {
+            background: #0a0a0a;
+            padding: 10px;
+            border-radius: 5px;
+            font-family: monospace;
+            word-break: break-all;
+            color: #ffcc00;
+            margin: 10px 0;
+        }
+    </style>
+</head>
+<body class="dashboard">
+    <nav class="nav-header">
+        <img src="/assets/logo.png" alt="hAIveMind" style="height: 32px;">
+        <div class="nav-links">
+            <a href="/admin/dashboard.html">Dashboard</a>
+            <a href="/admin/agents.html">Agents</a>
+            <a href="/admin/config.html">Config</a>
+            <a href="/admin/oauth-config.html" class="active">OAuth</a>
+            <a href="/admin/memory.html">Memory</a>
+        </div>
+        <button class="logout-btn" onclick="logout()">Logout</button>
+    </nav>
+
+    <main class="main-content">
+        <div class="card">
+            <h2>🔐 OAuth 2.1 Configuration</h2>
+            <p>Configure OAuth authentication for MCP clients. This allows Claude Desktop and other MCP clients to connect securely.</p>
+
+            <div class="oauth-section">
+                <div class="toggle-switch">
+                    <input type="checkbox" id="oauth-enabled" onchange="toggleOAuth()">
+                    <label class="toggle-label" for="oauth-enabled">
+                        <span id="oauth-status" class="status-indicator status-disabled"></span>
+                        Enable OAuth Authentication
+                    </label>
+                </div>
+                <p style="color: #888; font-size: 13px;">
+                    When enabled, MCP clients must authenticate using OAuth 2.1. Existing Bearer token auth will be replaced.
+                </p>
+            </div>
+
+            <div id="oauth-settings" style="display: none;">
+                <div class="oauth-section">
+                    <h3>Built-in OAuth Server</h3>
+                    <div class="form-row">
+                        <div class="form-group">
+                            <label for="issuer">Issuer URL</label>
+                            <input type="url" id="issuer" placeholder="https://haivemind.yourdomain.com">
+                        </div>
+                        <div class="form-group">
+                            <label for="token-lifetime">Token Lifetime (seconds)</label>
+                            <input type="number" id="token-lifetime" value="3600" min="300" max="86400">
+                        </div>
+                    </div>
+                    <div class="form-group">
+                        <label for="scopes">Supported Scopes (comma-separated)</label>
+                        <input type="text" id="scopes" value="memory:read,memory:write,tools:execute,agents:read,agents:manage,admin">
+                    </div>
+                </div>
+
+                <div class="oauth-section">
+                    <h3>External Provider (Optional)</h3>
+                    <div class="toggle-switch">
+                        <input type="checkbox" id="external-enabled" onchange="toggleExternal()">
+                        <label class="toggle-label" for="external-enabled">Use External OAuth Provider (Auth0, Okta, etc.)</label>
+                    </div>
+                    <div id="external-settings" style="display: none;">
+                        <div class="form-group">
+                            <label for="external-issuer">Provider Issuer URL</label>
+                            <input type="url" id="external-issuer" placeholder="https://your-tenant.auth0.com/">
+                        </div>
+                        <div class="form-group">
+                            <label for="jwks-uri">JWKS URI</label>
+                            <input type="url" id="jwks-uri" placeholder="https://your-tenant.auth0.com/.well-known/jwks.json">
+                        </div>
+                        <div class="form-group">
+                            <label for="audience">Audience</label>
+                            <input type="text" id="audience" placeholder="https://haivemind.yourdomain.com">
+                        </div>
+                    </div>
+                </div>
+
+                <div class="oauth-section">
+                    <h3>Registered OAuth Clients</h3>
+                    <p style="color: #888; font-size: 13px; margin-bottom: 15px;">
+                        Clients that can authenticate with the OAuth server. Each client gets a unique ID and secret.
+                    </p>
+                    <table class="client-table">
+                        <thead>
+                            <tr>
+                                <th>Client ID</th>
+                                <th>Scopes</th>
+                                <th>Grant Types</th>
+                                <th>Actions</th>
+                            </tr>
+                        </thead>
+                        <tbody id="clients-table-body">
+                            <tr>
+                                <td colspan="4" style="text-align: center; color: #888;">No clients registered</td>
+                            </tr>
+                        </tbody>
+                    </table>
+                    <button class="btn" onclick="showAddClientModal()" style="margin-top: 15px;">+ Add Client</button>
+                </div>
+            </div>
+
+            <div style="margin-top: 20px; display: flex; gap: 10px;">
+                <button class="btn btn-success" onclick="saveConfig()">💾 Save Configuration</button>
+                <button class="btn" onclick="testOAuth()">🔍 Test OAuth</button>
+                <button class="btn" onclick="loadConfig()">🔄 Reload</button>
+            </div>
+
+            <div id="config-status" style="margin-top: 15px;"></div>
+        </div>
+
+        <div class="card">
+            <h2>📋 Claude Desktop Configuration</h2>
+            <p>Add this to your Claude Desktop MCP configuration to connect with OAuth:</p>
+            <pre id="claude-config" style="background: #0a0a0a; padding: 15px; border-radius: 5px; overflow-x: auto;">
+{
+  "mcpServers": {
+    "haivemind": {
+      "url": "https://192.168.1.90:8443/sse",
+      "oauth": {
+        "client_id": "YOUR_CLIENT_ID",
+        "client_secret": "YOUR_CLIENT_SECRET"
+      }
+    }
+  }
+}</pre>
+        </div>
+    </main>
+
+    <!-- Add Client Modal -->
+    <div id="add-client-modal" class="modal">
+        <div class="modal-content">
+            <h3>Add OAuth Client</h3>
+            <div class="form-group">
+                <label for="new-client-id">Client ID</label>
+                <input type="text" id="new-client-id" placeholder="e.g., claude-desktop">
+            </div>
+            <div class="form-group">
+                <label for="new-client-secret">Client Secret (leave blank to auto-generate)</label>
+                <input type="text" id="new-client-secret" placeholder="Auto-generated if empty">
+            </div>
+            <div class="form-group">
+                <label for="new-client-scopes">Allowed Scopes (comma-separated)</label>
+                <input type="text" id="new-client-scopes" value="memory:read,memory:write,tools:execute">
+            </div>
+            <div class="form-group">
+                <label for="new-client-grants">Grant Types</label>
+                <select id="new-client-grants" multiple style="height: 80px;">
+                    <option value="authorization_code" selected>Authorization Code</option>
+                    <option value="client_credentials" selected>Client Credentials</option>
+                    <option value="refresh_token" selected>Refresh Token</option>
+                </select>
+            </div>
+            <div style="display: flex; gap: 10px; margin-top: 20px;">
+                <button class="btn btn-success" onclick="addClient()">Add Client</button>
+                <button class="btn" onclick="closeModal()">Cancel</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Client Secret Modal -->
+    <div id="secret-modal" class="modal">
+        <div class="modal-content">
+            <h3>Client Created Successfully</h3>
+            <p>Save this client secret now - it won't be shown again!</p>
+            <div class="form-group">
+                <label>Client ID</label>
+                <div class="secret-display" id="created-client-id"></div>
+            </div>
+            <div class="form-group">
+                <label>Client Secret</label>
+                <div class="secret-display" id="created-client-secret"></div>
+            </div>
+            <button class="btn" onclick="closeSecretModal()">I've Saved the Secret</button>
+        </div>
+    </div>
+
+    <script>
+        const token = localStorage.getItem('admin_token');
+        if (!token) {
+            window.location.href = '/admin/login.html';
+        }
+
+        let currentConfig = {};
+
+        async function loadConfig() {
+            try {
+                const response = await fetch('/admin/api/oauth/config', {
+                    headers: { 'Authorization': `Bearer ${token}` }
+                });
+                if (response.ok) {
+                    currentConfig = await response.json();
+                    updateUI();
+                } else {
+                    showStatus('Failed to load config', 'error');
+                }
+            } catch (e) {
+                showStatus('Error loading config: ' + e.message, 'error');
+            }
+        }
+
+        function updateUI() {
+            document.getElementById('oauth-enabled').checked = currentConfig.enabled;
+            document.getElementById('oauth-status').className = 'status-indicator ' +
+                (currentConfig.enabled ? 'status-enabled' : 'status-disabled');
+            document.getElementById('oauth-settings').style.display = currentConfig.enabled ? 'block' : 'none';
+
+            document.getElementById('issuer').value = currentConfig.issuer || '';
+            document.getElementById('token-lifetime').value = currentConfig.access_token_lifetime || 3600;
+            document.getElementById('scopes').value = (currentConfig.scopes_supported || []).join(',');
+
+            const ext = currentConfig.external_provider || {};
+            document.getElementById('external-enabled').checked = ext.enabled;
+            document.getElementById('external-settings').style.display = ext.enabled ? 'block' : 'none';
+            document.getElementById('external-issuer').value = ext.issuer || '';
+            document.getElementById('jwks-uri').value = ext.jwks_uri || '';
+            document.getElementById('audience').value = ext.audience || '';
+
+            updateClientsTable(currentConfig.clients || []);
+        }
+
+        function updateClientsTable(clients) {
+            const tbody = document.getElementById('clients-table-body');
+            if (clients.length === 0) {
+                tbody.innerHTML = '<tr><td colspan="4" style="text-align: center; color: #888;">No clients registered</td></tr>';
+                return;
+            }
+
+            tbody.innerHTML = clients.map(client => `
+                <tr>
+                    <td><code>${client.client_id}</code></td>
+                    <td>
+                        <div class="scopes-list">
+                            ${(client.scopes || []).map(s => `<span class="scope-tag">${s}</span>`).join('')}
+                        </div>
+                    </td>
+                    <td>${(client.grant_types || ['authorization_code']).join(', ')}</td>
+                    <td>
+                        <button class="btn btn-small btn-danger" onclick="deleteClient('${client.client_id}')">Delete</button>
+                    </td>
+                </tr>
+            `).join('');
+        }
+
+        function toggleOAuth() {
+            const enabled = document.getElementById('oauth-enabled').checked;
+            document.getElementById('oauth-status').className = 'status-indicator ' +
+                (enabled ? 'status-enabled' : 'status-disabled');
+            document.getElementById('oauth-settings').style.display = enabled ? 'block' : 'none';
+        }
+
+        function toggleExternal() {
+            const enabled = document.getElementById('external-enabled').checked;
+            document.getElementById('external-settings').style.display = enabled ? 'block' : 'none';
+        }
+
+        async function saveConfig() {
+            const config = {
+                enabled: document.getElementById('oauth-enabled').checked,
+                issuer: document.getElementById('issuer').value,
+                access_token_lifetime: parseInt(document.getElementById('token-lifetime').value),
+                scopes_supported: document.getElementById('scopes').value.split(',').map(s => s.trim()).filter(s => s),
+                external_provider: {
+                    enabled: document.getElementById('external-enabled').checked,
+                    issuer: document.getElementById('external-issuer').value,
+                    jwks_uri: document.getElementById('jwks-uri').value,
+                    audience: document.getElementById('audience').value
+                }
+            };
+
+            try {
+                const response = await fetch('/admin/api/oauth/config', {
+                    method: 'POST',
+                    headers: {
+                        'Authorization': `Bearer ${token}`,
+                        'Content-Type': 'application/json'
+                    },
+                    body: JSON.stringify(config)
+                });
+
+                const result = await response.json();
+                if (response.ok) {
+                    showStatus('Configuration saved! Restart server for changes to take effect.', 'success');
+                } else {
+                    showStatus('Error: ' + (result.error || 'Save failed'), 'error');
+                }
+            } catch (e) {
+                showStatus('Error saving config: ' + e.message, 'error');
+            }
+        }
+
+        async function testOAuth() {
+            try {
+                const response = await fetch('/.well-known/oauth-protected-resource');
+                if (response.ok) {
+                    const data = await response.json();
+                    showStatus('OAuth is active! Metadata: ' + JSON.stringify(data, null, 2), 'success');
+                } else if (response.status === 404) {
+                    showStatus('OAuth is disabled (404 on metadata endpoint)', 'warning');
+                } else {
+                    showStatus('OAuth test failed: ' + response.status, 'error');
+                }
+            } catch (e) {
+                showStatus('Error testing OAuth: ' + e.message, 'error');
+            }
+        }
+
+        function showAddClientModal() {
+            document.getElementById('add-client-modal').classList.add('active');
+        }
+
+        function closeModal() {
+            document.getElementById('add-client-modal').classList.remove('active');
+        }
+
+        function closeSecretModal() {
+            document.getElementById('secret-modal').classList.remove('active');
+        }
+
+        async function addClient() {
+            const clientId = document.getElementById('new-client-id').value.trim();
+            const clientSecret = document.getElementById('new-client-secret').value.trim();
+            const scopes = document.getElementById('new-client-scopes').value.split(',').map(s => s.trim()).filter(s => s);
+            const grantSelect = document.getElementById('new-client-grants');
+            const grantTypes = Array.from(grantSelect.selectedOptions).map(o => o.value);
+
+            if (!clientId) {
+                showStatus('Client ID is required', 'error');
+                return;
+            }
+
+            try {
+                const response = await fetch('/admin/api/oauth/clients', {
+                    method: 'POST',
+                    headers: {
+                        'Authorization': `Bearer ${token}`,
+                        'Content-Type': 'application/json'
+                    },
+                    body: JSON.stringify({
+                        client_id: clientId,
+                        client_secret: clientSecret || null,
+                        allowed_scopes: scopes,
+                        grant_types: grantTypes
+                    })
+                });
+
+                const result = await response.json();
+                if (response.ok) {
+                    closeModal();
+                    document.getElementById('created-client-id').textContent = result.client_id;
+                    document.getElementById('created-client-secret').textContent = result.client_secret;
+                    document.getElementById('secret-modal').classList.add('active');
+                    loadConfig();
+                } else {
+                    showStatus('Error: ' + (result.error || 'Failed to add client'), 'error');
+                }
+            } catch (e) {
+                showStatus('Error adding client: ' + e.message, 'error');
+            }
+        }
+
+        async function deleteClient(clientId) {
+            if (!confirm(`Delete client "${clientId}"?`)) return;
+
+            try {
+                const response = await fetch(`/admin/api/oauth/clients/${clientId}`, {
+                    method: 'DELETE',
+                    headers: { 'Authorization': `Bearer ${token}` }
+                });
+
+                if (response.ok) {
+                    showStatus('Client deleted', 'success');
+                    loadConfig();
+                } else {
+                    const result = await response.json();
+                    showStatus('Error: ' + (result.error || 'Delete failed'), 'error');
+                }
+            } catch (e) {
+                showStatus('Error deleting client: ' + e.message, 'error');
+            }
+        }
+
+        function showStatus(message, type) {
+            const status = document.getElementById('config-status');
+            status.innerHTML = `<div class="alert alert-${type}">${message}</div>`;
+            if (type === 'success') {
+                setTimeout(() => status.innerHTML = '', 5000);
+            }
+        }
+
+        function logout() {
+            localStorage.removeItem('admin_token');
+            window.location.href = '/admin/login.html';
+        }
+
+        // Load config on page load
+        loadConfig();
+    </script>
+</body>
+</html>

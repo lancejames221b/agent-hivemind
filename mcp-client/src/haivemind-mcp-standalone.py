@@ -244,15 +244,15 @@ class HAIveMindMCPStandalone:
         """Forward tool call to hAIveMind remote server"""
         try:
             payload = {
-                "jsonrpc": "2.0",
-                "method": "tools/call",
-                "params": {
-                    "name": tool_name,
-                    "arguments": arguments
-                },
-                "id": 1
-            }
-            
+                 "jsonrpc": "2.0",
+                 "method": "tools/call",
+                 "params": {
+                     "name": tool_name,
+                     "arguments": arguments
+                 },
+                 "id": 1
+             }
+             
             # Use asyncio to run the synchronous request
             loop = asyncio.get_event_loop()
             response = await loop.run_in_executor(
@@ -260,27 +260,46 @@ class HAIveMindMCPStandalone:
                 lambda: self.session.post(
                     f"{self.haivemind_url}/mcp",
                     json=payload,
-                    headers={"Content-Type": "application/json"}
+                    headers={
+                         "Content-Type": "application/json",
+                         "Accept": "application/json, text/event-stream"
+                    }
                 )
             )
             
             if response.status_code == 200:
-                return response.json()
+                return self._parse_mcp_response(response)
             else:
                 return {
-                    "error": {
-                        "code": -32000,
-                        "message": f"HTTP {response.status_code}: {response.text}"
-                    }
-                }
+                     "error": {
+                         "code": -32000,
+                         "message": f"HTTP {response.status_code}: {response.text}"
+                     }
+                  }
                 
         except Exception as e:
             return {
-                "error": {
-                    "code": -32000,
-                    "message": f"Connection error: {str(e)}"
-                }
-            }
+                 "error": {
+                     "code": -32000,
+                     "message": f"Connection error: {str(e)}"
+                 }
+             }
+
+    def _parse_mcp_response(self, response: requests.Response) -> Dict[str, Any]:
+        """Parse JSON-RPC responses from direct JSON or SSE transports."""
+        content_type = response.headers.get("content-type", "")
+        if "text/event-stream" not in content_type:
+            return response.json()
+
+        data_lines = []
+        for line in response.text.splitlines():
+            if line.startswith("data:"):
+                data_lines.append(line.removeprefix("data:").strip())
+
+        if not data_lines:
+            raise ValueError("SSE response did not contain a data payload")
+
+        return json.loads("".join(data_lines))
     
     async def run(self):
         """Run the MCP server"""

@@ -50,6 +50,53 @@ except ImportError:
     def get_kuzu_mcp_tools(*args, **kwargs):
         return None
 
+class MCPBearerAuthMiddleware:
+    """Pure-ASGI middleware enforcing bearer API-token auth on MCP transport routes.
+
+    Protects /mcp, /sse and /messages* (the MCP transports). All other paths
+    (/health, /admin/*, custom API routes) pass through untouched so existing
+    admin JWT auth and public endpoints keep their current behavior.
+    Validation delegates to AuthManager.validate_api_token so token roles stay
+    in one place. Streaming-safe: pure ASGI, never buffers the response body.
+    """
+
+    PROTECTED_PREFIXES = ("/mcp", "/sse", "/messages")
+
+    def __init__(self, app, auth_manager):
+        self.app = app
+        self.auth_manager = auth_manager
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        path = scope.get("path", "") or ""
+        if not path.startswith(self.PROTECTED_PREFIXES):
+            await self.app(scope, receive, send)
+            return
+        if not getattr(self.auth_manager, "enable_auth", False):
+            await self.app(scope, receive, send)
+            return
+        token = ""
+        for k, v in scope.get("headers", []):
+            if k.decode("latin-1").lower() == "authorization":
+                val = v.decode("latin-1")
+                if val.lower().startswith("bearer "):
+                    token = val[7:].strip()
+                break
+        valid, _role = self.auth_manager.validate_api_token(token) if token else (False, "none")
+        if not valid:
+            from starlette.responses import JSONResponse
+            resp = JSONResponse(
+                {"error": "unauthorized",
+                 "message": "Valid Bearer API token required for MCP transport"},
+                status_code=401,
+            )
+            await resp(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
+
+
 class RemoteMemoryMCPServer:
     """Remote MCP Server using FastMCP for HTTP/SSE transport"""
     
@@ -449,11 +496,11 @@ NETWORK TOPOLOGY:
         async def get_recent_memories(
             user_id: Optional[str] = None,
             category: Optional[str] = None,
-            hours: int = 24,
+            hours: int = 87600,
             limit: int = 5,
             offset: int = 0
         ) -> str:
-            """Get recent memories within a time window"""
+            """Get recent memories within a time window (default: all time)"""
             try:
                 # Get more results to handle pagination
                 extended_limit = limit + offset + 50
@@ -594,7 +641,10 @@ NETWORK TOPOLOGY:
         
         # ============ ClaudeOps Agent Management Tools ============
         
-        @self.mcp.tool()
+        # Agent delegation tools disabled — no workers registered, every call
+        # returns "no_suitable_agent". Implementation retained in memory_server.py
+        # for future wiring. Re-enable decorators when agents are registered.
+        # @self.mcp.tool()
         async def register_agent(
             role: str,
             capabilities: Optional[List[str]] = None,
@@ -611,8 +661,8 @@ NETWORK TOPOLOGY:
             except Exception as e:
                 logger.error(f"Error registering agent: {e}")
                 return f"Error registering agent: {str(e)}"
-        
-        @self.mcp.tool()
+
+        # @self.mcp.tool()
         async def get_agent_roster(
             include_inactive: bool = False,
             limit: int = 20,
@@ -650,7 +700,7 @@ NETWORK TOPOLOGY:
                 logger.error(f"Error getting agent roster: {e}")
                 return f"Error getting agent roster: {str(e)}"
         
-        @self.mcp.tool()
+        # @self.mcp.tool()
         async def delegate_task(
             task_description: str,
             required_capabilities: Optional[List[str]] = None,
@@ -672,7 +722,7 @@ NETWORK TOPOLOGY:
                 logger.error(f"Error delegating task: {e}")
                 return f"Error delegating task: {str(e)}"
         
-        @self.mcp.tool()
+        # @self.mcp.tool()
         async def query_agent_knowledge(
             agent_id: str,
             query: str,
@@ -823,7 +873,7 @@ NETWORK TOPOLOGY:
                     logger.warning(f"Could not create ChromaDB collection: {e}")
                 
                 # Broadcast category creation
-                await self.broadcast_discovery(
+                await self.storage.broadcast_discovery(
                     message=f"New memory category created: {category_name}",
                     category="category_management",
                     severity="info"
@@ -1154,56 +1204,56 @@ Category successfully restored from backup!"""
                 logger.error(f"Error restoring category: {e}")
                 return f"❌ Restore error: {str(e)}"
 
-        async def _get_memory_categories(self) -> Dict[str, Any]:
-            """Helper method to get all memory categories"""
-            try:
-                # Get from config first
-                config_categories = self.config.get('memory', {}).get('categories', [])
-                categories = {cat: {'status': 'active', 'source': 'config'} for cat in config_categories}
-                
-                # Get dynamic categories from memory
-                dynamic_categories = await self.storage.search_memories(
-                    query="Memory category definition",
-                    category="category_definitions", 
-                    limit=100
-                )
-                
-                for cat_mem in dynamic_categories:
-                    try:
-                        cat_content = cat_mem['content']
-                        if ': {' in cat_content:
-                            cat_data = json.loads(cat_content.split(': ', 1)[1])
-                            cat_name = cat_data.get('name')
-                            if cat_name:
-                                categories[cat_name] = {**cat_data, 'source': 'dynamic'}
-                    except:
-                        continue
-                
-                return categories
-            except:
-                return {}
+    async def _get_memory_categories(self) -> Dict[str, Any]:
+        """Helper method to get all memory categories"""
+        try:
+            # Get from config first
+            config_categories = self.config.get('memory', {}).get('categories', [])
+            categories = {cat: {'status': 'active', 'source': 'config'} for cat in config_categories}
+            
+            # Get dynamic categories from memory
+            dynamic_categories = await self.storage.search_memories(
+                query="Memory category definition",
+                category="category_definitions", 
+                limit=100
+            )
+            
+            for cat_mem in dynamic_categories:
+                try:
+                    cat_content = cat_mem['content']
+                    if ': {' in cat_content:
+                        cat_data = json.loads(cat_content.split(': ', 1)[1])
+                        cat_name = cat_data.get('name')
+                        if cat_name:
+                            categories[cat_name] = {**cat_data, 'source': 'dynamic'}
+                except:
+                    continue
+            
+            return categories
+        except:
+            return {}
 
-        async def _get_memory_categories_with_stats(self) -> Dict[str, Any]:
-            """Helper method to get categories with memory counts"""
-            try:
-                categories = await self._get_memory_categories()
-                
-                for cat_name in categories.keys():
-                    try:
-                        # Get memory count for this category
-                        memories = await self.storage.search_memories(
-                            query="*",
-                            category=cat_name,
-                            limit=1  # Just to get count, not actual memories
-                        )
-                        # This is simplified - in real implementation would get actual counts
-                        categories[cat_name]['memory_count'] = len(memories) if memories else 0
-                    except:
-                        categories[cat_name]['memory_count'] = 0
-                
-                return categories
-            except:
-                return {}
+    async def _get_memory_categories_with_stats(self) -> Dict[str, Any]:
+        """Helper method to get categories with memory counts"""
+        try:
+            categories = await self._get_memory_categories()
+            
+            for cat_name in categories.keys():
+                try:
+                    # Get memory count for this category
+                    memories = await self.storage.search_memories(
+                        query="*",
+                        category=cat_name,
+                        limit=1  # Just to get count, not actual memories
+                    )
+                    # This is simplified - in real implementation would get actual counts
+                    categories[cat_name]['memory_count'] = len(memories) if memories else 0
+                except:
+                    categories[cat_name]['memory_count'] = 0
+            
+            return categories
+        except:
+            return {}
 
         # Project Management Integration Tools
         @self.mcp.tool()
@@ -1262,7 +1312,7 @@ Category successfully restored from backup!"""
                     project_category_created = False
                 
                 # Broadcast project creation
-                await self.broadcast_discovery(
+                await self.storage.broadcast_discovery(
                     message=f"New DevOps project created: {project_name}",
                     category="project_management",
                     severity="info"
@@ -8707,8 +8757,28 @@ main "$@" """,
                 
                 logger.info(f"🔐 Starting server with SSL - cert: {cert_file}, key: {key_file}")
             
-            # Run the server (SSL must be configured during FastMCP initialization)
-            self.mcp.run(transport="streamable-http")
+            # Build the Starlette app directly (mirrors
+            # FastMCP.run(transport="streamable-http")) so bearer auth can be
+            # enforced on the MCP transport routes via middleware.
+            starlette_app = self.mcp.streamable_http_app()
+            starlette_app.add_middleware(
+                MCPBearerAuthMiddleware, auth_manager=self.auth
+            )
+            logger.info("🔐 Bearer API-token auth enforced on /mcp, /sse, /messages")
+            import uvicorn
+            import anyio
+            _uv_kwargs = {}
+            if ssl_enabled:
+                _uv_kwargs = {"ssl_certfile": cert_file, "ssl_keyfile": key_file}
+            _uv_config = uvicorn.Config(
+                starlette_app,
+                host=self.mcp.settings.host,
+                port=self.mcp.settings.port,
+                log_level=self.mcp.settings.log_level.lower(),
+                **_uv_kwargs,
+            )
+            _uv_server = uvicorn.Server(_uv_config)
+            anyio.run(_uv_server.serve)
             
         except Exception as e:
             logger.error(f"💥 Network portal activation failed: {e} - remote hive access unavailable")

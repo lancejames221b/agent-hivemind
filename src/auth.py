@@ -109,6 +109,12 @@ class AuthManager:
         elif token == self.agent_token:
             return True, 'agent'
         
+        # Team-issued agent tokens (per-agent, e.g. partner integrations)
+        _team_tokens = self.api_tokens.get('team_tokens', {}) or {}
+        for _team_name, _team_token in _team_tokens.items():
+            if token and _team_token and token == _team_token:
+                return True, 'agent'
+        
         return False, 'none'
     
     def generate_jwt_token(self, payload: Dict, expires_hours: int = 24) -> str:
