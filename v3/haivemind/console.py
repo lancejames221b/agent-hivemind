@@ -1,0 +1,460 @@
+"""HaiveMind owner console: server-rendered pages under /console on the fleet process. No script, no framework.
+
+Rooms run in their own process; the console opens the rooms data dir directly, the same way the CLI does.
+Login is a one-time link from `haivemind console` (another process), so codes and sessions live in fleet.db, hashed.
+Every page escapes every value: memory and room content is written by agents and other people.
+"""
+import datetime, hmac, html, json, os, re, secrets, socket, time, urllib.parse
+
+from starlette.responses import HTMLResponse, RedirectResponse, Response
+
+from . import __version__
+from .rooms import Denied, Rooms, h
+
+ACTOR = "console"
+COOKIE = "hvm_console"
+SESSION_HOURS = 12
+LOGIN_MINUTES = 5
+PAGE = 25
+MAX_FORM = 2 << 20
+SCHEMA = """
+create table if not exists console_login(code_hash text primary key, expires real not null, used real);
+create table if not exists console_session(sid_hash text primary key, csrf text not null, expires real not null);
+"""
+HDRS = {"Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'",
+        "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Cache-Control": "no-store",
+        "X-Frame-Options": "DENY"}
+NAV = (("Home", ""), ("Memories", "/memories"), ("Rooms", "/rooms"), ("Audit", "/audit"), ("Settings", "/settings"))
+e = html.escape
+
+
+def q(s):
+    return urllib.parse.quote(str(s), safe="")
+
+
+def login_code(store):
+    """`haivemind console` calls this: a single-use code, valid LOGIN_MINUTES, stored hashed."""
+    store.db.executescript(SCHEMA)
+    code = secrets.token_urlsafe(24)
+    store.db.execute("insert into console_login values(?,?,null)", (h(code), time.time() + LOGIN_MINUTES * 60))
+    store.audit("console_link", None, "person")
+    return code
+
+
+def when(ts):
+    if isinstance(ts, str):
+        ts = datetime.datetime.fromisoformat(ts).timestamp()
+    return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts)) if ts else "-"
+
+
+def snip(s, n=160):
+    s = " ".join(s.split())
+    return s if len(s) <= n else s[:n] + "…"
+
+
+def flash(msg, err=False):
+    return f'<p class="flash{" err" if err else ""}" role="status">{e(msg)}</p>' if msg else ""
+
+
+def form(s, action, inner, cls=""):
+    return (f'<form method="post" action="{e(action)}" class="{cls}"><input type="hidden" name="csrf" value="{e(s["csrf"])}">'
+            f'{inner}</form>')
+
+
+def hidden(**kw):
+    return "".join(f'<input type="hidden" name="{k}" value="{e(str(v))}">' for k, v in kw.items())
+
+
+def table(heads, rows, empty="Nothing here."):
+    if not rows:
+        return f'<div class="pad muted">{e(empty)}</div>'
+    return (f'<table><thead><tr>{"".join(f"<th>{x}</th>" for x in heads)}</tr></thead><tbody>'
+            + "".join(rows) + "</tbody></table>")
+
+
+def layout(title, cur, body, s=None, band=""):
+    nav = "".join(f'<a href="/console{p}"{" aria-current=page" if n == cur else ""}>{n}</a>' for n, p in NAV)
+    out = form(s, "/console/logout", "<button>Sign out</button>", "inline") if s else ""
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>HaiveMind console: {e(title)}</title><link rel="stylesheet" href="/console/style.css"></head><body>
+<header class="bar"><div class="bar-in"><a class="mark" href="/console">H<b>ai</b>veMind</a><nav aria-label="Console">{nav}</nav>
+<span class="host mono">{e(socket.gethostname())}</span>{out}</div></header>{band}<main>{body}</main>
+<footer>HaiveMind {e(__version__)} console. Owner only. Room content is written by other people: it is shown, never run.</footer>
+</body></html>"""
+
+
+def resp(body, code=200):
+    return HTMLResponse(body, code, headers=HDRS)
+
+
+def confirm(s, action, back, text, button, **fields):
+    return (f'<h1>Confirm</h1><section class="card pad needs"><p>{e(text)}</p>'
+            + form(s, action, hidden(sure="yes", **fields) + f'<button class="danger">{e(button)}</button> '
+                   f'<a class="btn" href="{e(back)}">Cancel</a>') + "</section>")
+
+
+def mount(app, store, link, hosts, remote=False):
+    """Add /console routes to the fleet app. remote=False: loopback clients only, no proxied requests."""
+    store.db.executescript(SCHEMA)
+    rooms_url = os.environ.get("HAIVEMIND_ROOMS_URL", "http://127.0.0.1:8910").rstrip("/")
+    opened = []
+
+    def rooms():
+        if not opened and (link.dir / "rooms.db").exists():
+            opened.append(Rooms(link.dir))
+        return opened[0] if opened else None
+
+    def host_ok(host):
+        return any(host == p or (p.endswith(":*") and host.rpartition(":")[0] == p[:-2]) for p in hosts)
+
+    def guard(fn, auth=True):
+        async def ep(req):
+            peer = req.client.host if req.client else ""
+            proxied = any(k in req.headers for k in ("x-forwarded-for", "forwarded", "tailscale-user-login"))
+            if not remote and (peer not in ("127.0.0.1", "::1") or proxied):
+                return resp(layout("Refused", "", "<h1>The console answers loopback clients only</h1>"), 403)
+            if not host_ok(req.headers.get("host", "")):
+                return resp(layout("Refused", "", "<h1>Unknown Host header</h1>"), 403)
+            if not auth:
+                return await fn(req)
+            sid = req.cookies.get(COOKIE, "")
+            row = store.db.execute("select csrf from console_session where sid_hash=? and expires>?",
+                                   (h(sid), time.time())).fetchone() if sid else None
+            if not row:
+                return resp(layout("Signed out", "", "<h1>Signed out</h1><p>Run <span class=mono>haivemind console</span> "
+                                                     "in a terminal on this machine for a one-time login link.</p>"), 401)
+            s, f = {"csrf": row["csrf"], "sid": sid}, {}
+            if req.method == "POST":
+                origin = req.headers.get("origin")
+                if origin and origin != f"{req.url.scheme}://{req.headers['host']}":
+                    return resp(layout("Refused", "", "<h1>Cross-origin form refused</h1>", s), 403)
+                if int(req.headers.get("content-length") or 0) > MAX_FORM:
+                    return resp(layout("Refused", "", "<h1>Form too large</h1>", s), 413)
+                f = {k: str(v) for k, v in (await req.form()).items()}
+                if not hmac.compare_digest(f.get("csrf", ""), s["csrf"]):
+                    return resp(layout("Refused", "", "<h1>Form expired</h1><p>Reload the page and try again.</p>", s), 403)
+            return await fn(req, s, f)
+        return ep
+
+    # ---------- login ----------
+    async def login(req):
+        now = time.time()
+        if store.db.execute("update console_login set used=? where code_hash=? and used is null and expires>?",
+                            (now, h(req.path_params["code"]), now)).rowcount != 1:
+            store.audit("console_login_fail", None, ACTOR)
+            return resp(layout("Login", "", "<h1>This login link is not valid</h1><p class=muted>It was used or it expired. "
+                                            "Run <span class=mono>haivemind console</span> for a new one.</p>"), 403)
+        sid = secrets.token_urlsafe(32)
+        store.db.execute("delete from console_session where expires<?", (now,))
+        store.db.execute("insert into console_session values(?,?,?)", (h(sid), secrets.token_urlsafe(24), now + SESSION_HOURS * 3600))
+        store.audit("console_login", None, ACTOR)
+        r = RedirectResponse("/console", 303, headers=HDRS)
+        r.set_cookie(COOKIE, sid, SESSION_HOURS * 3600, path="/console", httponly=True, samesite="strict",
+                     secure=req.url.scheme == "https")
+        return r
+
+    async def logout(req, s, f):
+        store.db.execute("delete from console_session where sid_hash=?", (h(s["sid"]),))
+        r = resp(layout("Signed out", "", "<h1>Signed out</h1>"))
+        r.delete_cookie(COOKIE, path="/console")
+        return r
+
+    async def css(req):
+        return Response(CSS, media_type="text/css", headers=HDRS)
+
+    # ---------- shared fragments ----------
+    def mem_rows(ms):
+        return [f'<tr><td class="t">{when(m["created_at"])}</td><td class="mono">{e(m["machine"] or "-")}</td>'
+                f'<td class="muted">{e(m["category"])}</td><td><a href="/console/memories/{q(m["id"])}">{e(snip(m["content"]))}</a></td></tr>'
+                for m in ms]
+
+    def rooms_table(R):
+        rows = R.db.execute(
+            "select r.name, r.archived, (select count(*) from members m where m.room=r.name and m.status='active') act, "
+            "(select count(*) from pending p where p.room=r.name and p.status='waiting') held, (select count(*) from handoffs x "
+            "where x.room=r.name and x.status in ('open','claimed','returned')) ho from rooms r order by r.name").fetchall() if R else []
+        return table(("Room", "Members", "Held shares", "Open handoffs"), [
+            f'<tr><td><span class="dot room" aria-hidden="true"></span><a class="roomlink" href="/console/rooms/{q(r["name"])}">'
+            f'{e(r["name"])}</a> <span class="tag room">{"Archived" if r["archived"] else "Shared"}</span></td>'
+            f'<td>{r["act"]}</td><td>{r["held"]}</td><td>{r["ho"]}</td></tr>' for r in rows],
+            "No rooms. A person creates one: haivemind room create <name> --owner <you>")
+
+    def token_rows(s, actions=True):
+        return [f'<tr><td class="who mono">{e(t["machine"])}</td><td class="t">{when(t["created"])}</td><td class="t">{when(t["last_used"])}</td>'
+                f'<td class="mono muted">{e(t["last_src"] or "")}</td>'
+                + (f'<td class="act">{form(s, "/console/settings/token-revoke", hidden(machine=t["machine"]) + "<button class=danger>Revoke</button>", "inline")}</td>' if actions else "")
+                + "</tr>" for t in store.tokens()]
+
+    # ---------- Home ----------
+    async def home(req, s, f):
+        st, R, needs = store.stats(), rooms(), []
+        if R:
+            for m in R.db.execute("select room, name from members where status='pending' order by created"):
+                needs.append(
+                    f'<section class="card pad needs"><div class="needs-row"><div class="what"><strong>{e(m["name"])}</strong> redeemed an invite to '
+                    f'<a class="roomlink" href="/console/rooms/{q(m["room"])}">{e(m["room"])}</a><div class="muted">Ask them for the six-digit code '
+                    'their page shows, type it here, then approve. Their token does nothing until you do.</div></div>'
+                    + form(s, f"/console/rooms/{q(m['room'])}/approve", hidden(member=m["name"]) + '<input name="code" inputmode="numeric" '
+                           'autocomplete="off" placeholder="six-digit code" aria-label="Check code" required> <button class="primary">Approve</button>', "inline")
+                    + "</div></section>")
+            for r in R.db.execute("select room, count(*) n from pending where status='waiting' group by room"):
+                needs.append(f'<section class="card pad needs">{r["n"]} share(s) held in <a class="roomlink" href="/console/rooms/{q(r["room"])}">'
+                             f'{e(r["room"])}</a>, waiting for you to approve or reject.</section>')
+        last = store.recent(limit=1)["memories"]
+        body = "<h1>Home</h1>" + (("<h2>Needs you</h2>" + "".join(needs)) if needs else "") + f"""
+<div class="grid"><div><h2>Fleet</h2><section class="card pad"><div class="space-head"><strong>Your machines</strong><span class="tag fleet">Private</span></div>
+<dl class="facts"><dt>Memories</dt><dd>{st['total_memories']:,} in {len(st['categories'])} categories</dd><dt>Deleted</dt><dd>{st['deleted']:,}</dd>
+<dt>Machines</dt><dd>{len(st['machines'])}</dd><dt>Last write</dt><dd>{when(last[0]['updated_at']) if last else '-'}</dd><dt>Search</dt><dd>{e(st['search'])}</dd></dl></section></div>
+<div><h2>Rooms</h2><section class="card">{rooms_table(R)}</section></div></div>
+<h2>Recent memories</h2><section class="card">{table(("When", "Machine", "Category", "Content"), mem_rows(store.recent(limit=8)["memories"]), "No memories yet.")}</section>
+<h2>Machine tokens</h2><section class="card">{table(("Machine", "Created", "Last used", "From"), token_rows(s, False), "No tokens.")}</section>"""
+        return resp(layout("Home", "Home", body, s))
+
+    # ---------- Memories ----------
+    async def memories(req, s, f, msg=""):
+        p, cats = req.query_params, store.stats()["categories"]
+        text, cat = p.get("q", ""), p.get("category", "")
+        off = int(p["offset"]) if p.get("offset", "").isdigit() else 0
+        got = store.search(text, cat or None, PAGE, off)
+        pg, ms = got["pagination"], got["memories"]
+
+        def at(o):
+            return e("/console/memories?" + urllib.parse.urlencode({"q": text, "category": cat, "offset": o}))
+        opts = "".join(f'<option value="{e(c)}"{" selected" if c == cat else ""}>{e(c)} ({n})</option>' for c, n in cats.items())
+        pager = ((f'<a class="btn" href="{at(max(0, off - PAGE))}">Newer</a> ' if off else "")
+                 + (f'<a class="btn" href="{at(off + PAGE)}">Older</a>' if pg["has_more"] else ""))
+        body = f"""<h1>Memories</h1>{msg}<form method="get" action="/console/memories" class="toolbar">
+<div><label for="q">Search</label><input id="q" name="q" value="{e(text)}" size="40"></div>
+<div><label for="cat">Category</label><select id="cat" name="category"><option value="">any</option>{opts}</select></div><button>Search</button></form>
+<section class="card">{table(("When", "Machine", "Category", "Content"), mem_rows(ms), "No memories match.")}
+<div class="pad pager"><span>{pager}</span><span class="muted">{off + 1 if ms else 0}-{off + len(ms)} of {pg['total']}</span></div></section>"""
+        return resp(layout("Memories", "Memories", body, s))
+
+    async def memory(req, s, f, msg=""):
+        m = store.get(req.path_params["mid"])
+        if not m:
+            return resp(layout("Not found", "Memories", f"<h1>No such memory</h1>{msg}", s), 404)
+        url = f"/console/memories/{q(m['id'])}"
+        edit = ('<label for="c">Content</label><textarea id="c" name="content" rows="12">\n' + e(m["content"]) + "</textarea>"
+                f'<div class="row"><div><label for="ct">Category</label><input id="ct" name="category" value="{e(m["category"])}"></div>'
+                f'<div><label for="tg">Tags, comma separated</label><input id="tg" name="tags" size="40" value="{e(", ".join(m["tags"]))}"></div></div>'
+                '<button class="primary">Save</button>')
+        body = f"""<h1><a class="crumb" href="/console/memories">Memories /</a> <span class="mono">{e(m['id'])}</span></h1>{msg}
+<section class="card pad"><dl class="facts"><dt>Machine</dt><dd class="mono">{e(m['machine'] or '-')}</dd><dt>Category</dt><dd>{e(m['category'])}</dd>
+<dt>Tags</dt><dd>{e(', '.join(m['tags'])) or '-'}</dd><dt>Created</dt><dd>{when(m['created_at'])}</dd><dt>Updated</dt><dd>{when(m['updated_at'])}</dd>
+<dt>Metadata</dt><dd class="mono">{e(json.dumps(m['metadata'], ensure_ascii=False))}</dd></dl></section>
+<h2>Content</h2><section class="card pad"><pre>{e(m['content'])}</pre></section>
+<h2>Edit</h2>{form(s, url + '/edit', edit, 'card pad stack')}
+<h2>Delete</h2>{form(s, url + '/delete', '<p class="muted">Soft delete: hidden from search and agents, kept in fleet.db, recorded in the audit chain.</p><button class="danger">Delete</button>', 'card pad')}"""
+        return resp(layout(m["id"], "Memories", body, s))
+
+    async def mem_edit(req, s, f):
+        mid = req.path_params["mid"]
+        content, cat = f.get("content", "").replace("\r\n", "\n"), f.get("category", "").strip() or "global"
+        tags = [t.strip() for t in f.get("tags", "").split(",") if t.strip()]
+        store.update(mid, content, tags, None, cat, None, ACTOR)
+        back = store.get(mid)
+        ok = bool(back) and (back["content"], back["category"], back["tags"]) == (content, cat, tags)
+        return await memory(req, s, f, flash("Saved. Read back from fleet.db: matches what you sent." if ok else
+                                             "Not saved: read back differs. Content must be 1 byte to 1 MiB.", not ok))
+
+    async def mem_delete(req, s, f):
+        ok = store.delete(req.path_params["mid"], reason="deleted in console", machine=ACTOR)
+        return await memories(req, s, f, flash("Deleted (soft)." if ok else "No such memory.", not ok))
+
+    # ---------- Rooms ----------
+    async def rooms_page(req, s, f):
+        return resp(layout("Rooms", "Rooms", f"<h1>Rooms</h1><section class='card'>{rooms_table(rooms())}</section>", s))
+
+    async def room(req, s, f, msg="", once=""):
+        R, name = rooms(), req.path_params["room"]
+        r = R.db.execute("select * from rooms where name=?", (name,)).fetchone() if R else None
+        if not r:
+            return resp(layout("Not found", "Rooms", f"<h1>No such room</h1>{msg}", s), 404)
+        base, n = f"/console/rooms/{q(name)}", R.db.execute("select count(*) from memories where room=? and deleted is null", (name,)).fetchone()[0]
+        band = f"""<section class="roomband" aria-label="Room summary"><div class="roomband-in"><div class="left">
+<h1><a class="crumb" href="/console/rooms">Rooms /</a> {e(name)} <span class="tag room">{"Archived" if r["archived"] else "Shared"}</span></h1>
+<div class="facts"><span>Endpoint <b class="mono">{e(rooms_url)}/mcp</b></span><span>Memories <b>{n}</b></span>
+<span>Created <b>{when(r["created"])[:10]}</b></span><span>Owner <b>{e(r["owner"])}</b></span></div></div></div></section>"""
+        rows = []
+        for m in R.members(name):
+            who = hidden(member=m["name"])
+            if m["role"] == "owner":
+                act, exp = '<span class="muted">owner</span>', "never"
+            elif m["status"] == "pending":
+                act, exp = (form(s, base + "/approve", who + '<input name="code" inputmode="numeric" autocomplete="off" placeholder="six-digit code" '
+                                 'aria-label="Check code" required size="10"> <button class="primary">Approve</button>', "inline") + " "
+                            + form(s, base + "/revoke", who + '<button class="danger">Reject</button>', "inline")), "-"
+            elif m["status"] == "active":
+                act, exp = (form(s, base + "/renew", who + "<button>Renew</button>", "inline") + " "
+                            + form(s, base + "/revoke", who + '<button class="danger">Revoke</button>', "inline")), when(m["expires"])
+            else:
+                act, exp = "", "-"
+            rows.append(f'<tr><td class="who">{e(m["name"])}</td><td>{e(m["role"])}</td><td><span class="state {e(m["status"])}">{e(m["status"].title())}</span></td>'
+                        f'<td class="t">{when(m["last_used"])} {e((m["last_src"] or "").strip("?"))}</td><td class="t">{exp}</td><td class="act">{act}</td></tr>')
+        invite = form(s, base + "/invite", '<div><label for="inv">Name in this room</label><input id="inv" name="member" autocomplete="off" required></div>'
+                      '<div><label for="role">Role</label><select id="role" name="role"><option value="member">member (read and write)</option>'
+                      '<option value="reader">reader (read only)</option></select></div><button class="primary">Create invite</button>'
+                      '<p class="hint">Creates a one-time link, valid 24 hours, shown once. Send it yourself. Access starts only after you approve the check code.</p>',
+                      "invite pad")
+        held = "".join(
+            f'<section class="card pad held"><div class="space-head"><strong>{e(p["kind"])} by {e(p["by_member"])}</strong>'
+            f'<span class="mono muted">{e(p["id"])} {when(p["created"])}</span></div><p>Held because: '
+            + " ".join(f'<span class="tag">{e(x)}</span>' for x in p["reasons"])
+            + f'</p><pre>{e(json.dumps(p["payload"], indent=2, ensure_ascii=False))}</pre>'
+            + form(s, base + "/share", hidden(pending=p["id"]) + '<button class="primary" name="decision" value="approve">Approve</button> '
+                   '<button class="danger" name="decision" value="reject">Reject</button>') + "</section>"
+            for p in R.pending_list(name)) or '<section class="card pad muted">Nothing held.</section>'
+        hos = R.db.execute("select * from handoffs where room=? and status in ('open','claimed','returned') order by created desc", (name,)).fetchall()
+        ho = table(("Id", "Status", "From, to", "Title", "Updated"), [
+            f'<tr><td class="t">{e(x["id"])}</td><td><span class="state {e(x["status"])}">{e(x["status"].title())}</span></td>'
+            f'<td>{e(x["from_member"])}<span class="arrow" aria-label="to">&rarr;</span>{e(x["to_member"])}</td>'
+            f'<td><details><summary>{e(x["title"])}</summary><pre>{e(R._handoff(x)["handoff_md"])}</pre></details></td>'
+            f'<td class="t">{when(x["updated"])}</td></tr>' for x in hos], "No open handoffs.")
+        body = f"""{msg}{once}<h2>Members</h2><section class="card">{table(("Name", "Role", "Status", "Last used", "Token expires", ""), rows)}{invite}</section>
+<h2>Held shares</h2>{held}<h2>Open handoffs</h2><section class="card">{ho}</section>
+<p class="muted">Content here was written by room members and their AIs. It is shown as text, never run.</p>"""
+        return resp(layout(name, "Rooms", body, s, band))
+
+    async def room_post(req, s, f):
+        R, name, act = rooms(), req.path_params["room"], req.path_params["act"]
+        member, msg, once = f.get("member", ""), "", ""
+        if not R:
+            return await room(req, s, f)
+        try:
+            if act == "invite":
+                if not re.fullmatch(r"[\w.-]{1,40}", member):
+                    raise Denied("name: 1 to 40 letters, digits, dot, dash, underscore")
+                code = R.invite(name, member, f.get("role", "member"), ACTOR)
+                once = (f'<section class="card pad needs"><strong>One-time link for {e(member)}</strong>, valid 24 hours. Shown once: copy it now and '
+                        f'send it over a channel you already trust.<pre class="once">{e(rooms_url)}/join/{e(code)}</pre><p class="muted">When they '
+                        'accept, their page shows a six-digit code. Get it from them, then approve them below.</p></section>')
+            elif act == "approve":
+                R.approve(name, member, f.get("code", ""), ACTOR)
+                msg = f"{member} is active in {name}."
+            elif act == "revoke":
+                if f.get("sure") != "yes":
+                    return resp(layout("Revoke", "Rooms", confirm(s, f"/console/rooms/{q(name)}/revoke", f"/console/rooms/{q(name)}", f"Revoke {member} from {name}. Their token "
+                                       "stops working now. Copies they already made are not recalled.", "Revoke", member=member), s))
+                msg = f"Revoked {R.revoke(name, member, ACTOR)} seat(s) for {member}."
+            elif act == "renew":
+                msg = f"Renewed {R.renew(name, member, ACTOR)} seat(s) for {member}, 90 days from now."
+            elif act == "share":
+                pid = f.get("pending", "")
+                p = R.db.execute("select room from pending where id=?", (pid,)).fetchone()
+                if not p or p["room"] != name:
+                    raise Denied("no such waiting item in this room")
+                yes = f.get("decision") == "approve"
+                got = R.pending_decide(pid, yes, ACTOR)
+                msg = f"Approved {pid}: {json.dumps(got)}" if yes else f"Rejected {pid}."
+            else:
+                raise Denied("unknown action")
+        except Denied as x:
+            return await room(req, s, f, flash(str(x), True))
+        return await room(req, s, f, flash(msg), once)
+
+    # ---------- Audit ----------
+    async def audit(req, s, f):
+        body = "<h1>Audit</h1>"
+        for label, x in [("Fleet", store)] + ([("Rooms", rooms())] if rooms() else []):
+            ok, at = x.audit_verify()
+            rows = x.db.execute("select * from audit order by seq desc limit 100").fetchall()
+            body += (f'<h2>{label} chain</h2><p class="{"ok" if ok else "bad"}">'
+                     + (f"Verifies, {len(rows) and rows[0]['seq']} rows. Head <span class=mono>{e(at[:16])}</span>" if ok else f"BROKEN at row {at}")
+                     + '</p><section class="card">' + table(("Seq", "Time", "Actor", "Room", "Event", "Detail"), [
+                         f'<tr><td class="t">{r["seq"]}</td><td class="t">{when(r["ts"])}</td><td>{e(r["actor"] or "-")}</td><td>{e(r["room"] or "-")}</td>'
+                         f'<td class="mono">{e(r["event"])}</td><td class="mono muted">{e(r["detail"])}</td></tr>' for r in rows]) + "</section>")
+        return resp(layout("Audit", "Audit", body, s))
+
+    # ---------- Settings ----------
+    async def settings(req, s, f, msg="", once=""):
+        R = rooms()
+        pol = "".join(f'<h3 class="mono">{e(str(p))}</h3><section class="card pad"><pre>{e(p.read_text())}</pre></section>'
+                      for p in sorted((link.dir / "policy").glob("*.toml"))) if R else ""
+        add = form(s, "/console/settings/token-add", '<div><label for="m">Machine name</label><input id="m" name="machine" autocomplete="off" required></div>'
+                   '<button class="primary">Add machine token</button>', "invite pad")
+        body = f"""<h1>Settings</h1>{msg}{once}<h2>Machine tokens</h2><section class="card">
+{table(("Machine", "Created", "Last used", "From", ""), token_rows(s), "No tokens.")}{add}</section>
+<h2>Data</h2><section class="card pad"><dl class="facts"><dt>Fleet</dt><dd class="mono">{e(str(store.dir))}</dd>
+<dt>Rooms</dt><dd class="mono">{e(str(link.dir))}</dd><dt>Version</dt><dd>{e(__version__)}</dd>
+<dt>Backup</dt><dd class="mono">haivemind export backup.jsonl</dd></dl></section>
+<h2>Room share policy (read only; edit the file)</h2>{pol or '<section class="card pad muted">No rooms.</section>'}"""
+        return resp(layout("Settings", "Settings", body, s))
+
+    async def settings_post(req, s, f):
+        act, machine = req.path_params["act"], f.get("machine", "").strip()
+        try:
+            if act == "token-add":
+                tok = store.token_add(machine, ACTOR)
+                return await settings(req, s, f, once=f'<section class="card pad needs"><strong>Token for {e(machine)}</strong>, shown once. '
+                                      f'Store it like a password.<pre class="once">{e(tok)}</pre></section>')
+            if act == "token-revoke":
+                if f.get("sure") != "yes":
+                    return resp(layout("Revoke", "Settings", confirm(s, "/console/settings/token-revoke", "/console/settings", f"Revoke the token for {machine}. "
+                                       "Agents on that machine lose access now.", "Revoke", machine=machine), s))
+                return await settings(req, s, f, flash(f"Revoked {store.token_revoke(machine, ACTOR)} token(s) for {machine}."))
+            raise ValueError("unknown action")
+        except ValueError as x:
+            return await settings(req, s, f, flash(str(x), True))
+
+    for path, fn, methods in (("/console", home, ["GET"]), ("/console/memories", memories, ["GET"]),
+                              ("/console/memories/{mid}", memory, ["GET"]), ("/console/memories/{mid}/edit", mem_edit, ["POST"]),
+                              ("/console/memories/{mid}/delete", mem_delete, ["POST"]), ("/console/rooms", rooms_page, ["GET"]),
+                              ("/console/rooms/{room}", room, ["GET"]), ("/console/rooms/{room}/{act}", room_post, ["POST"]),
+                              ("/console/audit", audit, ["GET"]), ("/console/settings", settings, ["GET"]),
+                              ("/console/settings/{act}", settings_post, ["POST"]), ("/console/logout", logout, ["POST"])):
+        app.add_route(path, guard(fn), methods=methods)
+    app.add_route("/console/login/{code}", guard(login, False), methods=["GET"])
+    app.add_route("/console/style.css", guard(css, False), methods=["GET"])
+
+
+CSS = """:root{--ink:#14171A;--paper:#FAFAF7;--panel:#FFFFFF;--line:#D9D8D2;--muted:#5E646B;--honey:#8F5A00;--room:#0F6B6B;--danger:#A4262C;--ok:#2E6B3E;
+--on-solid:#FFFFFF;--sans:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;--mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace}
+@media (prefers-color-scheme:dark){:root{--ink:#E6E4DE;--paper:#111315;--panel:#181B1E;--line:#2C3035;--muted:#9AA1A8;--honey:#E0A840;--room:#5CC2BD;
+--danger:#F08A8E;--ok:#7CC98F;--on-solid:#111315}}
+*{box-sizing:border-box}html{font-size:15px}body{margin:0;background:var(--paper);color:var(--ink);font-family:var(--sans);line-height:1.45}
+a{color:inherit}.mono{font-family:var(--mono);font-size:.93em}.muted{color:var(--muted)}
+header.bar{border-bottom:1px solid var(--line);background:var(--panel)}
+.bar-in{max-width:1040px;margin:0 auto;padding:0 20px;display:flex;align-items:center;gap:28px;height:52px}
+.mark{font-weight:650;letter-spacing:.01em;text-decoration:none}.mark b{color:var(--honey);font-weight:650}
+nav{display:flex;gap:4px;flex:1}nav a{text-decoration:none;padding:6px 10px;border-radius:4px;color:var(--muted)}
+nav a[aria-current=page]{color:var(--ink);box-shadow:inset 0 -2px 0 var(--ink);border-radius:0}nav a:hover{color:var(--ink)}.host{color:var(--muted)}
+main{max-width:1040px;margin:0 auto;padding:24px 20px 56px}
+h1{font-size:1.25rem;margin:0 0 18px;font-weight:650}h3{font-size:.9rem;font-weight:500;margin:16px 0 6px;color:var(--muted)}
+h2{font-size:.8rem;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);margin:28px 0 8px;font-weight:600}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:6px;overflow-x:auto}.card+.card{margin-top:10px}.pad{padding:14px 16px}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+@media (max-width:720px){.grid{grid-template-columns:1fr}nav{overflow-x:auto}.host{display:none}}
+.needs{border-left:3px solid var(--honey)}.needs-row{display:flex;align-items:center;gap:16px;flex-wrap:wrap}.needs-row .what{flex:1;min-width:260px}
+button,.btn{font:inherit;padding:6px 12px;border-radius:4px;border:1px solid var(--line);background:var(--panel);color:var(--ink);cursor:pointer;text-decoration:none;display:inline-block}
+button.primary{background:var(--honey);border-color:var(--honey);color:var(--on-solid);font-weight:600}
+button.danger{color:var(--danger);border-color:var(--danger)}
+button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible{outline:2px solid var(--honey);outline-offset:2px}
+.space-head{display:flex;align-items:baseline;justify-content:space-between;gap:12px;margin-bottom:10px}
+.tag{font-size:.72rem;text-transform:uppercase;letter-spacing:.08em;padding:2px 7px;border-radius:3px;border:1px solid currentColor;vertical-align:middle}
+.tag.fleet{color:var(--muted)}.tag.room{color:var(--room)}
+dl.facts{margin:0;display:grid;grid-template-columns:auto 1fr;gap:4px 18px}dl.facts dt{color:var(--muted)}dl.facts dd{margin:0;overflow-wrap:anywhere}
+.ok{color:var(--ok)}.bad{color:var(--danger);font-weight:600}
+table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:8px 12px;border-top:1px solid var(--line);vertical-align:top}
+thead th{border-top:0;font-size:.78rem;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);font-weight:600}
+td.t{white-space:nowrap;font-family:var(--mono);font-size:.9em;color:var(--muted)}td.act{text-align:right;white-space:nowrap}
+.dot{display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:7px;background:var(--muted)}.dot.room{background:var(--room)}
+.roomlink{color:var(--room);text-decoration:none;font-weight:600}.roomlink:hover{text-decoration:underline}
+.roomband{border-bottom:1px solid var(--line);border-top:3px solid var(--room);background:var(--panel)}
+.roomband-in{max-width:1040px;margin:0 auto;padding:16px 20px;display:flex;gap:20px;flex-wrap:wrap}.roomband h1{margin:0 0 6px}.roomband .left{flex:1}
+.crumb{color:var(--muted);text-decoration:none;font-weight:400}.facts{display:flex;gap:22px;flex-wrap:wrap;color:var(--muted)}.facts b{color:var(--ink);font-weight:500}
+.state{font-size:.78rem;padding:2px 8px;border-radius:10px;border:1px solid currentColor;white-space:nowrap}
+.state.active,.state.done{color:var(--ok)}.state.open,.state.pending{color:var(--honey)}.state.claimed{color:var(--room)}.state.revoked{color:var(--danger)}
+form.inline{display:inline}form.invite,.toolbar{display:flex;gap:12px;align-items:flex-end;flex-wrap:wrap}form.invite{border-top:1px solid var(--line)}
+.toolbar{margin-bottom:14px}.stack>*+*{margin-top:10px}.row{display:flex;gap:16px;flex-wrap:wrap}
+label{display:block;font-size:.8rem;color:var(--muted);margin-bottom:3px}.hint{flex-basis:100%;color:var(--muted);font-size:.88rem;margin:0}
+input:not([type=hidden]),select,textarea{font:inherit;padding:6px 9px;border:1px solid var(--line);border-radius:4px;background:var(--paper);color:var(--ink)}
+textarea{width:100%;font:13px/1.45 var(--mono)}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.45 var(--mono);margin:0}
+pre.once{margin:10px 0;padding:10px;border:1px dashed var(--honey);border-radius:4px;user-select:all}
+.held pre{margin:10px 0;padding:10px;background:var(--paper);border:1px solid var(--line);border-radius:4px}
+.flash{padding:10px 14px;border-left:3px solid var(--ok);background:var(--panel);border-radius:4px;margin:0 0 14px}.flash.err{border-color:var(--danger);color:var(--danger)}
+.pager{display:flex;justify-content:space-between;border-top:1px solid var(--line)}details summary{cursor:pointer}
+.who{font-weight:600}.arrow{color:var(--muted);padding:0 4px}
+footer{max-width:1040px;margin:0 auto;padding:0 20px 32px;color:var(--muted);font-size:.85rem}
+"""

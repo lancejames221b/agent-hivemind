@@ -14,6 +14,7 @@ listen = "127.0.0.1:8900"    # keep loopback; put TLS (Tailscale Serve, a revers
 allowed_hosts = []           # extra Host headers to accept, e.g. ["host.docker.internal:8900"]
 vectors = true               # hybrid search when installed with the [vectors] extra
 # vault_dir = "~/.haivemind/vault"
+# console_remote = false     # owner console at /console answers loopback only; true also allows other clients
 
 [rooms]                      # a second process: haivemind serve --rooms. It never opens the fleet store.
 listen = "127.0.0.1:8910"
@@ -161,6 +162,7 @@ def main(argv=None, prog="haivemind"):
     sh.add_parser("list").add_argument("room", nargs="?")
     for a in ("approve", "reject"):
         sh.add_parser(a).add_argument("pending_id")
+    sub.add_parser("console", help="print a one-time login link for the owner web console")
     au = sub.add_parser("audit").add_subparsers(dest="act", required=True)
     au.add_parser("verify"); t = au.add_parser("tail"); t.add_argument("-n", type=int, default=20); t.add_argument("--rooms", action="store_true")
     a = p.parse_args(argv)
@@ -190,7 +192,8 @@ def main(argv=None, prog="haivemind"):
         from .fleet import RoomLink, serve
         host, port = hostport(cfg["listen"])
         hosts = ["127.0.0.1:*", "localhost:*", *cfg["allowed_hosts"]]
-        return serve(store(cfg), RoomLink(rooms_dir, f"http://{cfg['rooms']['listen']}"), a.host or host, a.port or port, hosts)
+        return serve(store(cfg), RoomLink(rooms_dir, f"http://{cfg['rooms']['listen']}"), a.host or host, a.port or port, hosts,
+                     cfg.get("console_remote", False))
     if a.cmd == "doctor":
         return doctor(cfg)
 
@@ -228,6 +231,9 @@ def main(argv=None, prog="haivemind"):
         elif a.cmd == "import":
             with open(a.file) as f:
                 print(f"imported {store(cfg).import_(f)} memories")
+        elif a.cmd == "console":
+            from .console import LOGIN_MINUTES, login_code
+            person(); print(f"Owner console, works once within {LOGIN_MINUTES} minutes:\nhttp://{cfg['listen']}/console/login/{login_code(store(cfg))}")
         elif a.cmd == "room":
             R, url = Rooms(rooms_dir), cfg["rooms"]["public_url"].rstrip("/")
             if a.act == "create":

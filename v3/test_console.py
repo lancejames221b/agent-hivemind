@@ -1,0 +1,116 @@
+"""One runnable check for the owner console: python -m unittest -v test_console (from v3/)."""
+import os, re, tempfile, time, unittest
+
+TMP = tempfile.mkdtemp(prefix="hvm-console-test-")
+os.environ["HAIVEMIND_ROOMS_URL"] = "http://127.0.0.1:8910"
+
+from starlette.testclient import TestClient  # noqa: E402
+from haivemind import console, fleet  # noqa: E402
+from haivemind.rooms import Rooms, h  # noqa: E402
+
+BASE = "http://127.0.0.1:8900"
+
+
+def client(peer="127.0.0.1"):
+    return TestClient(APP, base_url=BASE, client=(peer, 50000), follow_redirects=False)
+
+
+def csrf(page):
+    return re.search(r'name="csrf" value="([^"]+)"', page).group(1)
+
+
+class Console(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        global APP
+        cls.S = fleet.Store(TMP + "/fleet", vectors=False)
+        cls.R = Rooms(TMP + "/rooms")
+        owner_token = cls.R.create_room("gg", "alice").read_text().strip()
+        cls.check = cls.R.redeem(cls.R.invite("gg", "bob"))[1]
+        cls.held = cls.R.store(cls.R.resolve(owner_token), "def deploy():\n    pass", category="code")["pending_id"]
+        APP = fleet.app(cls.S, fleet.RoomLink(TMP + "/rooms", "http://127.0.0.1:9"), ["127.0.0.1:*", "localhost:*"])
+        cls.c = client().__enter__()
+        r = cls.c.get(f"/console/login/{console.login_code(cls.S)}")
+        cls.cookie = r.headers["set-cookie"]
+        cls.c.cookies.set(console.COOKIE, r.cookies[console.COOKIE])
+
+    def test_login_link_single_use_and_expiry(self):
+        self.assertIn("httponly", self.cookie.lower()); self.assertIn("samesite=strict", self.cookie.lower())
+        self.assertNotIn("secure", self.cookie.lower())  # plain http on loopback
+        code = console.login_code(self.S)
+        self.assertEqual(client().get(f"/console/login/{code}").status_code, 303)
+        self.assertEqual(client().get(f"/console/login/{code}").status_code, 403)  # used
+        old = console.login_code(self.S)
+        self.S.db.execute("update console_login set expires=? where code_hash=?", (time.time() - 1, h(old)))
+        self.assertEqual(client().get(f"/console/login/{old}").status_code, 403)  # expired
+        self.assertEqual(client().get("/console/login/made-up").status_code, 403)
+
+    def test_cookie_required_and_tokens_do_not_cross(self):
+        self.assertEqual(client().get("/console").status_code, 401)
+        token = self.S.token_add("laptop")
+        self.assertEqual(client().get("/console", headers={"Authorization": f"Bearer {token}"}).status_code, 401)
+        self.assertEqual(self.c.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).status_code, 401)
+        self.assertEqual(self.c.get("/console").status_code, 200)
+
+    def test_loopback_only(self):
+        self.assertEqual(client("10.1.2.3").get("/console/login/x").status_code, 403)
+        self.assertEqual(self.c.get("/console", headers={"X-Forwarded-For": "10.1.2.3"}).status_code, 403)
+        self.assertEqual(self.c.get("/console", headers={"Host": "evil.example"}).status_code, 403)
+
+    def test_csrf_and_origin(self):
+        mid = self.S.add("keep me")
+        self.assertEqual(self.c.post(f"/console/memories/{mid}/delete", data={}).status_code, 403)
+        tok = csrf(self.c.get(f"/console/memories/{mid}").text)
+        self.assertEqual(self.c.post(f"/console/memories/{mid}/delete", data={"csrf": tok},
+                                     headers={"Origin": "http://evil.example"}).status_code, 403)
+        self.assertIsNotNone(self.S.get(mid))
+        self.assertEqual(self.c.post(f"/console/memories/{mid}/delete", data={"csrf": tok}, headers={"Origin": BASE}).status_code, 200)
+        self.assertIsNone(self.S.get(mid))
+
+    def test_xss_escaped(self):
+        mid = self.S.add('<script>alert(1)</script><img src=x onerror=alert(2)>', category="<b>cat</b>")
+        for path in ("/console", "/console/memories", f"/console/memories/{mid}"):
+            r = self.c.get(path)
+            self.assertNotIn("<script>alert", r.text); self.assertNotIn("<img src=x", r.text); self.assertNotIn("<b>cat", r.text)
+            self.assertIn("&lt;script&gt;alert(1)", r.text)
+            self.assertIn("default-src 'self'", r.headers["content-security-policy"])
+
+    def test_edit_reads_back(self):
+        mid = self.S.add("first draft", category="notes")
+        tok = csrf(self.c.get(f"/console/memories/{mid}").text)
+        r = self.c.post(f"/console/memories/{mid}/edit", data={"csrf": tok, "content": "second\r\ndraft", "category": "decision", "tags": "a, b"})
+        self.assertIn("Read back from fleet.db: matches", r.text)
+        m = self.S.get(mid)
+        self.assertEqual((m["content"], m["category"], m["tags"]), ("second\ndraft", "decision", ["a", "b"]))
+        self.assertEqual(self.S.db.execute("select actor from audit where event='update' order by seq desc").fetchone()[0], "console")
+
+    def test_room_approve_and_held_share(self):
+        tok = csrf(self.c.get("/console/rooms/gg").text)
+        wrong = "000000" if self.check != "000000" else "111111"
+        r = self.c.post("/console/rooms/gg/approve", data={"csrf": tok, "member": "bob", "code": wrong})
+        self.assertIn("does not match", r.text)
+        self.assertEqual({m["name"]: m["status"] for m in self.R.members("gg")}["bob"], "pending")
+        self.c.post("/console/rooms/gg/approve", data={"csrf": tok, "member": "bob", "code": self.check})
+        self.assertEqual({m["name"]: m["status"] for m in self.R.members("gg")}["bob"], "active")
+        page = self.c.get("/console/rooms/gg").text
+        self.assertIn(self.held, page); self.assertIn("def deploy():", page); self.assertIn("category:code", page)
+        r = self.c.post("/console/rooms/gg/share", data={"csrf": tok, "pending": self.held, "decision": "approve"})
+        self.assertIn("Approved", r.text)
+        self.assertEqual(self.R.db.execute("select status from pending where id=?", (self.held,)).fetchone()[0], "approved")
+        self.assertTrue(self.R.db.execute("select 1 from memories where room='gg' and content like 'def deploy%'").fetchone())
+        actors = {r[0] for r in self.R.db.execute("select actor from audit where event in ('approve','approve_fail','pending_approve')")}
+        self.assertEqual(actors, {"console"})
+        ok, _ = self.R.audit_verify(); self.assertTrue(ok)
+
+    def test_invite_link_shown_once_and_settings_token(self):
+        tok = csrf(self.c.get("/console/rooms/gg").text)
+        r = self.c.post("/console/rooms/gg/invite", data={"csrf": tok, "member": "carol", "role": "reader"})
+        self.assertRegex(r.text, r"http://127\.0\.0\.1:8910/join/[\w-]{20,}")
+        self.assertNotRegex(self.c.get("/console/rooms/gg").text, r"/join/[\w-]{20,}")
+        r = self.c.post("/console/settings/token-add", data={"csrf": tok, "machine": "desk"})
+        self.assertRegex(r.text, r"hvm_f_[\w-]{20,}")
+        self.assertNotIn("hvm_f_", self.c.get("/console/settings").text)
+
+
+if __name__ == "__main__":
+    unittest.main()

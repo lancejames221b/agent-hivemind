@@ -146,7 +146,7 @@ class Rooms(Audited):
         self.audit("room_create", name, owner)
         return p
 
-    def invite(self, room, member, role="member"):
+    def invite(self, room, member, role="member", actor="person"):
         if role not in ("member", "reader"):
             raise Denied("role must be member or reader")
         self._room(room)
@@ -155,7 +155,7 @@ class Rooms(Audited):
         code = secrets.token_urlsafe(32)
         now = time.time()
         self.db.execute("insert into invites values(?,?,?,?,?,?,null)", (h(code), room, member, role, now, now + INVITE_HOURS * 3600))
-        self.audit("invite", room, "person", member=member, role=role)
+        self.audit("invite", room, actor, member=member, role=role)
         return code
 
     def invite_info(self, code):
@@ -180,29 +180,29 @@ class Rooms(Audited):
         self.audit("redeem", inv["room"], inv["member"], src=src)
         return token, check, inv["room"], inv["member"]
 
-    def approve(self, room, member, check):
+    def approve(self, room, member, check, actor="person"):
         m = self.db.execute("select * from members where room=? and name=? and status='pending'", (room, member)).fetchone()
         if not m:
             raise Denied(f"no pending seat for {member} in {room}")
         if not hmac.compare_digest(m["check_hash"], h(room + check.strip().replace("-", ""))):
-            self.audit("approve_fail", room, "person", member=member)
+            self.audit("approve_fail", room, actor, member=member)
             raise Denied("check code does not match: do not approve, revoke and re-invite")
         now = time.time()
         self.db.execute("update members set status='active', approved=?, expires=?, check_hash=null where id=?",
                         (now, now + GUEST_DAYS * DAY, m["id"]))
-        self.audit("approve", room, "person", member=member)
+        self.audit("approve", room, actor, member=member)
 
-    def revoke(self, room, member):
+    def revoke(self, room, member, actor="person"):
         n = self.db.execute("update members set status='revoked', token_hash=null where room=? and name=? and role!='owner'",
                             (room, member)).rowcount
         self.db.execute("update invites set redeemed=? where room=? and member=? and redeemed is null", (time.time(), room, member))
-        self.audit("revoke", room, "person", member=member, seats=n)
+        self.audit("revoke", room, actor, member=member, seats=n)
         return n
 
-    def renew(self, room, member):
+    def renew(self, room, member, actor="person"):
         n = self.db.execute("update members set expires=? where room=? and name=? and status='active' and role!='owner'",
                             (time.time() + GUEST_DAYS * DAY, room, member)).rowcount
-        self.audit("renew", room, "person", member=member)
+        self.audit("renew", room, actor, member=member)
         return n
 
     def members(self, room):
@@ -214,12 +214,12 @@ class Rooms(Audited):
         return [dict(r) | {"payload": json.loads(r["payload"]), "reasons": json.loads(r["reasons"])}
                 for r in self.db.execute(q, (room,) if room else ())]
 
-    def pending_decide(self, pid, approve):
+    def pending_decide(self, pid, approve, actor="person"):
         p = self.db.execute("select * from pending where id=? and status='waiting'", (pid,)).fetchone()
         if not p:
             raise Denied("no such waiting item")
         self.db.execute("update pending set status=? where id=?", ("approved" if approve else "rejected", pid))
-        self.audit("pending_" + ("approve" if approve else "reject"), p["room"], "person", pending=pid)
+        self.audit("pending_" + ("approve" if approve else "reject"), p["room"], actor, pending=pid)
         if not approve:
             return None
         m = dict(self.db.execute("select * from members where room=? and name=?", (p["room"], p["by_member"])).fetchone())
