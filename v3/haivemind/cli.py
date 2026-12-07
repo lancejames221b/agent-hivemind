@@ -249,6 +249,8 @@ def main(argv=None, prog="haivemind"):
             with open(a.file) as f:
                 print(f"imported {store(cfg).import_(f)} memories")
         elif a.cmd == "migrate":
+            if a.tokens_from:
+                person()  # importing tokens grants access
             from . import migrate
             from .fleet import Store
             S = Store(home(), cfg.get("vault_dir"), cfg["vectors"])
