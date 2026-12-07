@@ -1,0 +1,22 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "haivemind"
+version = "3.0.0"
+description = "Private, self-hosted memory for your AI agents, plus owner-hosted rooms for sharing with other people's agents."
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = ["mcp==1.26.0"]
+
+[project.optional-dependencies]
+vectors = ["chromadb==1.5.0"]
+
+[project.scripts]
+haivemind = "haivemind.cli:main"
+haivemind-rooms = "haivemind.cli:rooms_main"
+
+[tool.hatch.build.targets.sdist]
+include = ["haivemind", "test_*.py", "README.md", "LICENSE"]

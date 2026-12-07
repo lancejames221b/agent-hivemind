@@ -102,19 +102,8 @@ class Denied(Exception):
     pass
 
 
-class Rooms:
-    def __init__(self, data_dir):
-        self.dir = Path(data_dir).expanduser()
-        self.dir.mkdir(parents=True, exist_ok=True)
-        os.chmod(self.dir, 0o700)
-        (self.dir / "policy").mkdir(exist_ok=True)
-        (self.dir / "owner-tokens").mkdir(mode=0o700, exist_ok=True)
-        self.db = sqlite3.connect(self.dir / "rooms.db", isolation_level=None, check_same_thread=False)
-        self.db.row_factory = sqlite3.Row
-        self.db.execute("pragma journal_mode=wal")
-        self.db.executescript(SCHEMA)
-
-    # ---------- audit: hash chain, ids and counts only, never content ----------
+class Audited:
+    """Hash-chained audit log on self.db. Ids and counts only, never content. Shared by fleet and rooms."""
     def audit(self, event, room=None, actor=None, **detail):
         last = self.db.execute("select hash from audit order by seq desc limit 1").fetchone()
         prev = last["hash"] if last else "0" * 64
@@ -129,6 +118,19 @@ class Rooms:
                 return False, r["seq"]
             prev = r["hash"]
         return True, prev
+
+
+class Rooms(Audited):
+    def __init__(self, data_dir):
+        self.dir = Path(data_dir).expanduser()
+        self.dir.mkdir(parents=True, exist_ok=True)
+        os.chmod(self.dir, 0o700)
+        (self.dir / "policy").mkdir(exist_ok=True)
+        (self.dir / "owner-tokens").mkdir(mode=0o700, exist_ok=True)
+        self.db = sqlite3.connect(self.dir / "rooms.db", isolation_level=None, check_same_thread=False)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("pragma journal_mode=wal")
+        self.db.executescript(SCHEMA)
 
     # ---------- people-only operations (CLI, never MCP) ----------
     def create_room(self, name, owner):
@@ -279,7 +281,7 @@ class Rooms:
                                                                          json.dumps(reasons), time.time(), "waiting"))
             self.audit("pending", m["room"], m["name"], kind=kind, pending=pid, reasons=reasons)
             return {"status": "waiting_for_person", "pending_id": pid, "reasons": reasons,
-                    "message": f"Held for {self._room(m['room'])['owner']} to approve: haivemind-rooms share approve {pid}"}
+                    "message": f"Held for {self._room(m['room'])['owner']} to approve: haivemind share approve {pid}"}
         return None
 
     # ---------- agent operations (MCP), always scoped to m['room'] ----------

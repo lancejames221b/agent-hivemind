@@ -1,6 +1,51 @@
-"""haivemind-rooms CLI. Granting, approving and revoking access are here only, never in MCP,
+"""haivemind CLI. Granting, approving and revoking access live here only, never in MCP,
 and they refuse to run without a terminal: a person runs them."""
-import argparse, datetime, getpass, json, os, sys
+import argparse, datetime, getpass, json, os, platform, socket, sqlite3, subprocess, sys, tomllib, urllib.request, warnings
+from pathlib import Path
+
+from . import __version__
+
+warnings.filterwarnings("ignore", module="pydantic_settings")  # noise from a dependency of mcp, every command
+os.umask(0o077)  # every file HaiveMind writes is owner-only
+
+DATA_HOME = Path(os.environ.get("XDG_DATA_HOME") or "~/.local/share").expanduser()
+CONFIG = '''# HaiveMind config. No secrets here: tokens are stored hashed in fleet.db.
+listen = "127.0.0.1:8900"    # keep loopback; put TLS (Tailscale Serve, a reverse proxy) in front for other machines
+allowed_hosts = []           # extra Host headers to accept, e.g. ["host.docker.internal:8900"]
+vectors = true               # hybrid search when installed with the [vectors] extra
+# vault_dir = "~/.haivemind/vault"
+
+[rooms]                      # a second process: haivemind serve --rooms. It never opens the fleet store.
+listen = "127.0.0.1:8910"
+data_dir = "{rooms_dir}"
+public_url = "http://127.0.0.1:8910"   # the URL guests reach, e.g. https://<your-host>:10443
+allowed_hosts = []           # e.g. ["<your-host>", "<your-host>:*"]
+'''
+
+
+def home():
+    return Path(os.environ.get("HAIVEMIND_HOME") or DATA_HOME / "haivemind").expanduser()
+
+
+def config():
+    c = tomllib.loads(CONFIG.format(rooms_dir=DATA_HOME / "haivemind-rooms"))
+    p = home() / "config.toml"
+    if p.exists():
+        f = tomllib.loads(p.read_text())
+        c["rooms"] |= f.pop("rooms", {})
+        c |= f
+    r = c["rooms"]  # env wins, so an existing rooms unit keeps working unchanged
+    r["data_dir"] = os.environ.get("HAIVEMIND_ROOMS_DIR") or r["data_dir"]
+    r["public_url"] = os.environ.get("HAIVEMIND_ROOMS_URL") or r["public_url"]
+    os.environ.setdefault("HAIVEMIND_ROOMS_DIR", str(Path(r["data_dir"]).expanduser()))
+    os.environ.setdefault("HAIVEMIND_ROOMS_URL", r["public_url"])
+    os.environ.setdefault("HAIVEMIND_ROOMS_HOSTS", ",".join(["127.0.0.1:*", "localhost:*", *r["allowed_hosts"]]))
+    return c
+
+
+def hostport(listen):
+    host, _, port = listen.rpartition(":")
+    return host.strip("[]"), int(port)
 
 
 def person():
@@ -12,10 +57,97 @@ def when(ts):
     return datetime.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M") if ts else "-"
 
 
-def main(argv=None):
-    p = argparse.ArgumentParser(prog="haivemind-rooms")
+def store(c):
+    from .fleet import Store
+    if not (home() / "fleet.db").exists():
+        sys.exit("not initialised: run haivemind init")
+    return Store(home(), c.get("vault_dir"), c["vectors"])
+
+
+def snippet(client, url, token):
+    if client == "claude":
+        return f'claude mcp add --transport http haivemind {url} --header "Authorization: Bearer {token}"'
+    if client == "hermes":
+        return f"# add to ~/.hermes/config.yaml\nmcp_servers:\n  haivemind:\n    url: {url}\n    headers:\n      Authorization: Bearer {token}"
+    return json.dumps({"mcpServers": {"haivemind": {"type": "http", "url": url, "headers": {"Authorization": f"Bearer {token}"}}}}, indent=2)
+
+
+def health(listen):
+    try:
+        return json.loads(urllib.request.urlopen(f"http://{listen}/health", timeout=3).read())
+    except OSError:
+        return None
+
+
+def encrypted(path):
+    """Best effort: is this path on an encrypted volume? True, False or None (unknown)."""
+    try:
+        if platform.system() == "Darwin":
+            return "FileVault is On" in subprocess.run(["fdesetup", "status"], capture_output=True, text=True).stdout
+        src = subprocess.run(["findmnt", "-no", "SOURCE", "-T", str(path)], capture_output=True, text=True).stdout.strip()
+        return "crypt" in subprocess.run(["lsblk", "-sno", "TYPE", src], capture_output=True, text=True).stdout if src else None
+    except OSError:
+        return None
+
+
+def doctor(c):
+    bad = 0
+
+    def say(level, msg):
+        nonlocal bad
+        bad += level == "FAIL"
+        print(f"{level:5} {msg}")
+    say("ok", f"haivemind {__version__}, python {platform.python_version()}, sqlite {sqlite3.sqlite_version}")
+    try:
+        import mcp.server  # noqa: F401
+        from importlib.metadata import version
+        say("ok", f"mcp {version('mcp')}")
+        sqlite3.connect(":memory:").execute("create virtual table t using fts5(x)")
+        say("ok", "SQLite FTS5 available")
+    except Exception as e:
+        say("FAIL", f"dependency check: {e}")
+    from .fleet import chromadb
+    say("ok", "vectors: chromadb installed, hybrid search" if chromadb else "vectors: not installed, FTS5 search (pip install 'haivemind[vectors]' for hybrid)")
+    for name, listen in (("fleet", c["listen"]), ("rooms", c["rooms"]["listen"])):
+        host = hostport(listen)[0]
+        say("ok" if host in ("127.0.0.1", "::1", "localhost") else "WARN",
+            f"{name} listens on {listen}" + ("" if host in ("127.0.0.1", "::1", "localhost") else ": not loopback, plain HTTP; put TLS in front"))
+    for name, d in (("fleet data", home()), ("rooms data", Path(c["rooms"]["data_dir"]).expanduser())):
+        if d.exists():
+            mode = d.stat().st_mode & 0o777
+            say("ok" if not mode & 0o077 else "FAIL", f"{name} {d} mode {mode:o}" + ("" if not mode & 0o077 else ": run chmod 700"))
+            enc = encrypted(d)
+            say("ok" if enc else "WARN", f"{name} volume encrypted: " + {True: "yes", False: "no, memories are plaintext on disk",
+                                                                          None: "unknown, check it yourself"}[enc])
+        else:
+            say("ok", f"{name} {d} not created yet")
+    if (home() / "fleet.db").exists():
+        s = store(c)
+        ok, at = s.audit_verify()
+        say("ok" if ok else "FAIL", "fleet audit chain " + ("verifies" if ok else f"BROKEN at row {at}"))
+        for t in s.tokens():
+            if (t["last_used"] or t["created"]) < datetime.datetime.now().timestamp() - 30 * 86400:
+                say("WARN", f"token for {t['machine']} unused for 30+ days: haivemind token revoke {t['machine']}")
+    return 1 if bad else 0
+
+
+def main(argv=None, prog="haivemind"):
+    p = argparse.ArgumentParser(prog=prog, description="HaiveMind: private memory for your AI agents, plus shared rooms.")
+    p.add_argument("--version", action="version", version=__version__)
     sub = p.add_subparsers(dest="cmd", required=True)
-    s = sub.add_parser("serve"); s.add_argument("--host", default="127.0.0.1"); s.add_argument("--port", type=int, default=8910)
+    i = sub.add_parser("init", help="create the data dir, config and the first machine token")
+    i.add_argument("--machine", default=socket.gethostname().split(".")[0])
+    s = sub.add_parser("serve", help="run the fleet server, or the rooms server with --rooms")
+    s.add_argument("--rooms", action="store_true"); s.add_argument("--host"); s.add_argument("--port", type=int)
+    t = sub.add_parser("token", help="fleet tokens, one per machine").add_subparsers(dest="act", required=True)
+    t.add_parser("list")
+    for a in ("add", "revoke"):
+        t.add_parser(a).add_argument("machine")
+    cn = sub.add_parser("connect", help="mint a token for a machine and print its MCP client config")
+    cn.add_argument("client", choices=["claude", "hermes", "json"]); cn.add_argument("machine")
+    sub.add_parser("doctor"); sub.add_parser("status"); sub.add_parser("reindex")
+    sub.add_parser("export").add_argument("file", nargs="?", default="-")
+    sub.add_parser("import").add_argument("file")
     r = sub.add_parser("room").add_subparsers(dest="act", required=True)
     c = r.add_parser("create"); c.add_argument("name"); c.add_argument("--owner", required=True)
     r.add_parser("list")
@@ -25,26 +157,82 @@ def main(argv=None):
         x = r.add_parser(a); x.add_argument("room"); x.add_argument("member")
         if a == "invite":
             x.add_argument("--role", default="member", choices=["member", "reader"])
-    sh = sub.add_parser("share").add_subparsers(dest="act", required=True)
+    sh = sub.add_parser("share", help="room items waiting for a person").add_subparsers(dest="act", required=True)
     sh.add_parser("list").add_argument("room", nargs="?")
     for a in ("approve", "reject"):
         sh.add_parser(a).add_argument("pending_id")
     au = sub.add_parser("audit").add_subparsers(dest="act", required=True)
-    au.add_parser("verify"); t = au.add_parser("tail"); t.add_argument("-n", type=int, default=20)
+    au.add_parser("verify"); t = au.add_parser("tail"); t.add_argument("-n", type=int, default=20); t.add_argument("--rooms", action="store_true")
     a = p.parse_args(argv)
+    cfg = config()
+    rooms_dir = Path(cfg["rooms"]["data_dir"]).expanduser()
+    fleet_url = f"http://{cfg['listen']}/mcp"
 
+    if a.cmd == "init":
+        from .fleet import Store
+        h, new = home(), not (home() / "config.toml").exists()
+        S = Store(h, cfg.get("vault_dir"), False)
+        if new:
+            (h / "config.toml").touch(mode=0o600)
+            (h / "config.toml").write_text(CONFIG.format(rooms_dir=rooms_dir))
+        print(f"data dir {h} (mode 700)\nconfig   {h / 'config.toml'}")
+        if S.tokens():
+            return print("already initialised. New machine: haivemind connect <claude|hermes|json> <machine>")
+        token = S.token_add(a.machine)
+        print(f"\nToken for {a.machine}, shown once. Store it like a password:\n{token}\n")
+        print(f"Start the server: haivemind serve\nThen add it to your agent (Claude Code):\n{snippet('claude', fleet_url, token)}")
+        return print(f"\nOther clients: haivemind connect <hermes|json> <machine> mints a token per machine.")
     if a.cmd == "serve":
-        from .server import serve
-        return serve(a.host, a.port)
+        if a.rooms:
+            from . import server
+            host, port = hostport(cfg["rooms"]["listen"])
+            return server.serve(a.host or host, a.port or port)
+        from .fleet import RoomLink, serve
+        host, port = hostport(cfg["listen"])
+        hosts = ["127.0.0.1:*", "localhost:*", *cfg["allowed_hosts"]]
+        return serve(store(cfg), RoomLink(rooms_dir, f"http://{cfg['rooms']['listen']}"), a.host or host, a.port or port, hosts)
+    if a.cmd == "doctor":
+        return doctor(cfg)
 
     from .rooms import Denied, Rooms
-    from .server import DATA, PUBLIC_URL
-    R = Rooms(DATA)
     try:
-        if a.cmd == "room":
+        if a.cmd == "token":
+            S = store(cfg)
+            if a.act == "list":
+                for x in S.tokens():
+                    print(f"{x['machine']:20} created {when(x['created'])}  last used {when(x['last_used'])} {x['last_src'] or ''}")
+            elif a.act == "add":
+                person(); print(f"Token for {a.machine}, shown once:\n{S.token_add(a.machine)}")
+            else:
+                person(); print(f"revoked {S.token_revoke(a.machine)} token(s) for {a.machine}")
+        elif a.cmd == "connect":
+            person(); print(snippet(a.client, fleet_url, store(cfg).token_add(a.machine)))
+        elif a.cmd == "status":
+            for name, listen in (("fleet", cfg["listen"]), ("rooms", cfg["rooms"]["listen"])):
+                print(f"{name:6} {listen:22} {'up' if health(listen) else 'down'}")
+            if (home() / "fleet.db").exists():
+                st = store(cfg).stats()
+                print(f"memories {st['total_memories']} in {len(st['categories'])} categories, {st['deleted']} deleted, "
+                      f"search {st['search']}, machines: {', '.join(st['machines']) or '-'}")
+            if (rooms_dir / "rooms.db").exists():
+                R = Rooms(rooms_dir)
+                for x in R.db.execute("select name from rooms where archived is null"):
+                    act = sum(m["status"] == "active" for m in R.members(x["name"]))
+                    print(f"room {x['name']}: {act} active members, {len(R.pending_list(x['name']))} waiting for a person")
+        elif a.cmd == "reindex":
+            print(f"reindexed {store(cfg).reindex()} memories")
+        elif a.cmd == "export":
+            out = sys.stdout if a.file == "-" else open(a.file, "x", opener=lambda f, fl: os.open(f, fl, 0o600))
+            n = store(cfg).export(out)
+            print(f"exported {n} memories (plaintext: encrypt it, e.g. with age or gpg)", file=sys.stderr)
+        elif a.cmd == "import":
+            with open(a.file) as f:
+                print(f"imported {store(cfg).import_(f)} memories")
+        elif a.cmd == "room":
+            R, url = Rooms(rooms_dir), cfg["rooms"]["public_url"].rstrip("/")
             if a.act == "create":
                 print(f"room {a.name} created, owner {a.owner}. Owner token file: {R.create_room(a.name, a.owner)}")
-                print(f"Share policy: {R.dir / 'policy' / (a.name + '.toml')}")
+                print(f"Share policy: {R.dir / 'policy' / (a.name + '.toml')}\nServe it: haivemind serve --rooms")
             elif a.act == "list":
                 for x in R.db.execute("select * from rooms"):
                     print(x["name"], "owner", x["owner"], "archived" if x["archived"] else "")
@@ -53,8 +241,8 @@ def main(argv=None):
                     print(f"{m['name']:16} {m['role']:7} {m['status']:8} expires {when(m['expires'])}  last used {when(m['last_used'])} {m['last_src'] or ''}")
             elif a.act == "invite":
                 person(); code = R.invite(a.room, a.member, a.role)
-                print(f"One-time link for {a.member}, valid 24h. Send it over a channel you already trust:\n{PUBLIC_URL}/join/{code}")
-                print(f"When they accept, they see a six-digit code. Get it from them, then: haivemind-rooms room approve {a.room} {a.member}")
+                print(f"One-time link for {a.member}, valid 24h. Send it over a channel you already trust:\n{url}/join/{code}")
+                print(f"When they accept, they see a six-digit code. Get it from them, then: {prog} room approve {a.room} {a.member}")
             elif a.act == "approve":
                 person(); R.approve(a.room, a.member, getpass.getpass(f"Code {a.member} reads to you: "))
                 print(f"{a.member} is active in {a.room}")
@@ -66,6 +254,7 @@ def main(argv=None):
                 person(); R.db.execute("update rooms set archived=strftime('%s','now') where name=?", (a.room,))
                 R.audit("archive", a.room, "person"); print(f"{a.room} archived; every token for it is dead")
         elif a.cmd == "share":
+            R = Rooms(rooms_dir)
             if a.act == "list":
                 for x in R.pending_list(a.room):
                     print(f"\n{x['id']}  {x['room']}  {x['kind']} by {x['by_member']}  {when(x['created'])}  why: {', '.join(x['reasons'])}")
@@ -73,14 +262,27 @@ def main(argv=None):
             else:
                 person(); print(R.pending_decide(a.pending_id, a.act == "approve") or "rejected")
         elif a.cmd == "audit":
+            chains = [("fleet", store(cfg))] if (home() / "fleet.db").exists() else []
+            chains += [("rooms", Rooms(rooms_dir))] if (rooms_dir / "rooms.db").exists() else []
             if a.act == "verify":
-                ok, at = R.audit_verify(); print("audit chain ok, head " + at if ok else f"audit chain BROKEN at row {at}")
-                return 0 if ok else 1
-            for x in list(R.db.execute("select * from audit order by seq desc limit ?", (a.n,)))[::-1]:
-                print(when(x["ts"]), x["room"] or "-", x["actor"] or "-", x["event"], x["detail"])
-    except Denied as e:
+                bad = 0
+                for name, x in chains:
+                    ok, at = x.audit_verify(); bad += not ok
+                    print(f"{name} audit chain ok, head {at}" if ok else f"{name} audit chain BROKEN at row {at}")
+                return 1 if bad else 0
+            for name, x in chains:
+                if (name == "rooms") == a.rooms:
+                    for e in list(x.db.execute("select * from audit order by seq desc limit ?", (a.n,)))[::-1]:
+                        print(when(e["ts"]), e["room"] or "-", e["actor"] or "-", e["event"], e["detail"])
+    except (Denied, ValueError) as e:
         sys.exit(f"refused: {e}")
 
 
-if __name__ == "__main__":
-    sys.exit(main())
+def rooms_main(argv=None):
+    """The old haivemind-rooms entry point: same commands, but `serve` means the rooms server."""
+    argv = list(sys.argv[1:] if argv is None else argv)
+    return main(argv[:1] + ["--rooms"] + argv[1:] if argv[:1] == ["serve"] else argv, prog="haivemind-rooms")
+
+
+if __name__ == "__main__":  # `python -m haivemind.cli` is what the deployed rooms unit runs: keep its meaning
+    sys.exit(rooms_main())

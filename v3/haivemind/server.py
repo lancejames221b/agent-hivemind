@@ -18,7 +18,7 @@ PUBLIC_URL = os.environ.get("HAIVEMIND_ROOMS_URL", "http://127.0.0.1:8910").rstr
 ALLOWED_HOSTS = [h for h in os.environ.get("HAIVEMIND_ROOMS_HOSTS", "127.0.0.1:*,localhost:*").split(",") if h]
 FAIL_LIMIT = 10  # auth failures per source per minute before 429
 
-rooms = Rooms(DATA)
+rooms: Rooms = None  # opened by app(); importing this module touches no data
 mcp = FastMCP(
     "haivemind-room",
     instructions="A HaiveMind room: memory shared between named people for one collaboration. Your token reaches one "
@@ -92,7 +92,7 @@ def handoff(ctx: Context, to: str, title: str, current_state: str, next_work: li
             important_context: str | None = None, known_issues: list[str] | str | None = None,
             files_to_review: list[str] | str | None = None, notes: str | None = None,
             memory_ids: list[str] | None = None, source: str = "fleet") -> dict:
-    """Hand work to another member of this room. Fields follow the mb-agent-rules handoff.md sections.
+    """Hand work to another member of this room. Fields follow the common handoff.md headings.
     files_to_review holds pointers only (repo, branch, commit, links), never file contents."""
     return run(rooms.handoff, me(ctx), to, title, current_state, next_work, important_context, known_issues,
                files_to_review, notes, memory_ids, source)
@@ -117,8 +117,9 @@ def source(scope) -> str:
 
 
 class Auth:
-    def __init__(self, app):
-        self.app = app
+    """Shared by both modes: resolve(token, src) -> scope dict or None, audit(event, room, actor, **detail)."""
+    def __init__(self, app, resolve, audit):
+        self.app, self.resolve, self.audit = app, resolve, audit
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http" or not scope["path"].startswith("/mcp"):
@@ -130,10 +131,10 @@ class Auth:
         if len(q) >= FAIL_LIMIT:
             return await JSONResponse({"error": "too many failures"}, 429)(scope, receive, send)
         auth = dict(scope.get("headers", [])).get(b"authorization", b"").decode()
-        member = rooms.resolve(auth[7:].strip(), src) if auth.lower().startswith("bearer ") else None
+        member = self.resolve(auth[7:].strip(), src) if auth.lower().startswith("bearer ") else None
         if not member:
             q.append(now)
-            rooms.audit("auth_fail", None, None, src=src)
+            self.audit("auth_fail", None, None, src=src)
             return await JSONResponse({"error": "unauthorized"}, 401)(scope, receive, send)
         scope["hvm_member"] = member
         return await self.app(scope, receive, send)
@@ -189,11 +190,13 @@ async def health(_):
     return JSONResponse({"ok": True, "service": "haivemind-rooms"})
 
 
-def app():
+def app(data=None):
+    global rooms
+    rooms = Rooms(data or DATA)
     a = mcp.streamable_http_app()
     a.add_route("/join/{code}", join, methods=["GET", "POST"])
     a.add_route("/health", health, methods=["GET"])
-    return Auth(a)
+    return Auth(a, rooms.resolve, rooms.audit)
 
 
 def serve(host="127.0.0.1", port=8910):
