@@ -70,7 +70,9 @@ def snippet(client, url, token):
         return f'claude mcp add --transport http haivemind {url} --header "Authorization: Bearer {token}"'
     if client == "hermes":
         return f"# add to ~/.hermes/config.yaml\nmcp_servers:\n  haivemind:\n    url: {url}\n    headers:\n      Authorization: Bearer {token}"
-    return json.dumps({"mcpServers": {"haivemind": {"type": "http", "url": url, "headers": {"Authorization": f"Bearer {token}"}}}}, indent=2)
+    if client == "codex":
+        return f"export HAIVEMIND_TOKEN={token}   # keep it in your shell env, like a password\ncodex mcp add haivemind --url {url} --bearer-token-env-var HAIVEMIND_TOKEN"
+    return json.dumps({"mcpServers": {"haivemind": {"type": "http", "url": url, "headers": {"Authorization": f"Bearer {token}"}}}}, indent=2)  # json and omp (~/.omp/agent/mcp.json)
 
 
 def health(listen):
@@ -144,8 +146,10 @@ def main(argv=None, prog="haivemind"):
     t.add_parser("list")
     for a in ("add", "revoke"):
         t.add_parser(a).add_argument("machine")
-    cn = sub.add_parser("connect", help="mint a token for a machine and print its MCP client config")
-    cn.add_argument("client", choices=["claude", "hermes", "json"]); cn.add_argument("machine")
+    cn = sub.add_parser("connect", help="mint a token for a machine, print its MCP client config, install the agent skill")
+    cn.add_argument("client", choices=["claude", "hermes", "omp", "codex", "json"]); cn.add_argument("machine")
+    cn.add_argument("--no-skill", action="store_true", help="do not install the HaiveMind skill for this agent")
+    cn.add_argument("--force", action="store_true", help="replace a skill file haivemind did not write")
     sub.add_parser("doctor"); sub.add_parser("status"); sub.add_parser("reindex")
     sub.add_parser("export").add_argument("file", nargs="?", default="-")
     sub.add_parser("import").add_argument("file")
@@ -179,11 +183,11 @@ def main(argv=None, prog="haivemind"):
             (h / "config.toml").write_text(CONFIG.format(rooms_dir=rooms_dir))
         print(f"data dir {h} (mode 700)\nconfig   {h / 'config.toml'}")
         if S.tokens():
-            return print("already initialised. New machine: haivemind connect <claude|hermes|json> <machine>")
+            return print("already initialised. New machine: haivemind connect <claude|hermes|omp|codex|json> <machine>")
         token = S.token_add(a.machine)
         print(f"\nToken for {a.machine}, shown once. Store it like a password:\n{token}\n")
         print(f"Start the server: haivemind serve\nThen add it to your agent (Claude Code):\n{snippet('claude', fleet_url, token)}")
-        return print(f"\nOther clients: haivemind connect <hermes|json> <machine> mints a token per machine.")
+        return print(f"\nOther clients: haivemind connect <hermes|omp|codex|json> <machine> mints a token per machine.")
     if a.cmd == "serve":
         if a.rooms:
             from . import server
@@ -209,7 +213,17 @@ def main(argv=None, prog="haivemind"):
             else:
                 person(); print(f"revoked {S.token_revoke(a.machine)} token(s) for {a.machine}")
         elif a.cmd == "connect":
-            person(); print(snippet(a.client, fleet_url, store(cfg).token_add(a.machine)))
+            person()
+            if not a.no_skill:  # before the token, so a refusal leaves no orphan token behind
+                from . import skills
+                if a.client == "json":
+                    print(f"agent rules: paste {skills.BODY} into your agent's AGENTS.md or system prompt", file=sys.stderr)
+                else:
+                    try:
+                        print("skill %s: %s" % skills.install(a.client, a.force)[::-1], file=sys.stderr)
+                    except FileExistsError as e:
+                        sys.exit(f"refused: {e} Or --no-skill.")
+            print(snippet(a.client, fleet_url, store(cfg).token_add(a.machine)))
         elif a.cmd == "status":
             for name, listen in (("fleet", cfg["listen"]), ("rooms", cfg["rooms"]["listen"])):
                 print(f"{name:6} {listen:22} {'up' if health(listen) else 'down'}")
