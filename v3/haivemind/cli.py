@@ -153,6 +153,9 @@ def main(argv=None, prog="haivemind"):
     sub.add_parser("doctor"); sub.add_parser("status"); sub.add_parser("reindex")
     sub.add_parser("export").add_argument("file", nargs="?", default="-")
     sub.add_parser("import").add_argument("file")
+    mg = sub.add_parser("migrate", help="one-shot import of a 2.x Chroma store (a cold copy of data/chroma) into a fresh data dir")
+    mg.add_argument("--from-chroma", required=True); mg.add_argument("--tokens-from", help="2.x config.json: import its tokens as hashes")
+    mg.add_argument("--skip-token", action="append", default=[], help="2.x token name not to import (repeatable)")
     r = sub.add_parser("room").add_subparsers(dest="act", required=True)
     c = r.add_parser("create"); c.add_argument("name"); c.add_argument("--owner", required=True)
     r.add_parser("list")
@@ -245,6 +248,15 @@ def main(argv=None, prog="haivemind"):
         elif a.cmd == "import":
             with open(a.file) as f:
                 print(f"imported {store(cfg).import_(f)} memories")
+        elif a.cmd == "migrate":
+            from . import migrate
+            from .fleet import Store
+            S = Store(home(), cfg.get("vault_dir"), cfg["vectors"])
+            counts, secs = migrate.migrate(S, a.from_chroma)
+            print(f"migrated {sum(c['source'] for c in counts.values())} records in {secs:.0f}s")
+            if a.tokens_from:
+                print("tokens imported for:", ", ".join(migrate.import_tokens(S, a.tokens_from, a.skip_token)))
+            return 1 if migrate.verify(S, a.from_chroma) else 0
         elif a.cmd == "console":
             from .console import LOGIN_MINUTES, login_code
             person(); print(f"Owner console, works once within {LOGIN_MINUTES} minutes:\nhttp://{cfg['listen']}/console/login/{login_code(store(cfg))}")
