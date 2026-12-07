@@ -25,7 +25,7 @@ def call(url, token, tool, **args):
                                  {"Authorization": f"Bearer {token}", "Content-Type": "application/json",
                                   "Accept": "application/json, text/event-stream"})
     try:
-        res = json.loads(urllib.request.urlopen(req, timeout=20).read())["result"]
+        res = server.rpc(urllib.request.urlopen(req, timeout=20).read())["result"]  # SSE, like 2.x
     except urllib.error.HTTPError as e:
         return e.code
     text = res["content"][0]["text"]
@@ -47,7 +47,8 @@ class Fleet(unittest.TestCase):
         R.approve("proj", "bob", "".join(re.search(r"class=big>(\d{3})-(\d{3})<", page).groups()))
         cls.S = fleet.Store(TMP + "/fleet")
         cls.tok = cls.S.token_add("laptop")
-        cls.url = start(fleet.app(cls.S, fleet.RoomLink(TMP + "/rooms", cls.rooms_url), ["127.0.0.1:*"]))
+        cls.url = start(fleet.app(cls.S, fleet.RoomLink(TMP + "/rooms", cls.rooms_url),
+                                  ["127.0.0.1:*", "generic.fin-snares.ts.net", "generic.fin-snares.ts.net:*", "host.docker.internal:8900"]))
 
     def store(self, content, **kw):
         return call(self.url, self.tok, "store_memory", content=content, **kw).split("ID: ")[1]
@@ -78,7 +79,8 @@ class Fleet(unittest.TestCase):
 
     def test_04_room_content_absent_from_fleet_search(self):
         self.assertEqual(call(self.rooms_url, self.bob, "store_memory", content="bob wrote quokkacanary here")["status"], "stored")
-        self.assertEqual(call(self.url, self.tok, "search_memories", query="quokkacanary")["memories"], [])
+        got = call(self.url, self.tok, "search_memories", query="quokkacanary")["memories"]  # hybrid never comes back empty
+        self.assertFalse([m for m in got if "quokkacanary" in m["content"]])
         self.assertEqual(call(self.url, self.tok, "get_recent_memories", limit=100)["pagination"]["total"],
                          self.S.stats()["total_memories"])
         self.assertTrue(call(self.url, self.tok, "search_memories", query="quokkacanary", room="proj")["memories"])
@@ -126,9 +128,27 @@ class Fleet(unittest.TestCase):
         self.assertIn("Invalid filename", call(self.url, self.tok, "pull_vault_file", filename="../fleet.db"))
         mid = self.store("temporary wombat")
         self.assertIn("recycle bin", call(self.url, self.tok, "delete_memory", memory_id=mid))
-        self.assertEqual(call(self.url, self.tok, "search_memories", query="wombat")["memories"], [])
+        self.assertNotIn(mid, [m["id"] for m in call(self.url, self.tok, "search_memories", query="temporary wombat", limit=100)["memories"]])
         self.assertEqual(self.S.db.execute("select count(*) from memories where id=?", (mid,)).fetchone()[0], 1)
         self.assertTrue(self.S.audit_verify()[0])
+
+    def test_09_host_header_and_hidden_category(self):  # B2: Tailscale Serve and docker0 Host headers; B4: security opt-in
+        def host(h):
+            req = urllib.request.Request(self.url + "/mcp", b'{"jsonrpc":"2.0","id":1,"method":"tools/list"}',
+                                         {"Host": h, "Authorization": f"Bearer {self.tok}", "Content-Type": "application/json",
+                                          "Accept": "application/json, text/event-stream"})
+            try:
+                return urllib.request.urlopen(req, timeout=20).status
+            except urllib.error.HTTPError as e:
+                return e.code
+        self.assertEqual([host(x) for x in ("generic.fin-snares.ts.net", "generic.fin-snares.ts.net:443",
+                                            "host.docker.internal:8900", "host.docker.internal:9999", "evil.example")],
+                         [200, 200, 200, 421, 421])
+        sec = self.store("[OBS-MEM] ostrichioc indicator list", category="security")
+        ids = lambda **kw: [m["id"] for m in call(self.url, self.tok, kw.pop("tool", "search_memories"), limit=100, **kw)["memories"]]
+        self.assertNotIn(sec, ids(query="ostrichioc indicator list"))
+        self.assertNotIn(sec, ids(tool="get_recent_memories"))
+        self.assertEqual(ids(query="ostrichioc", category="security")[0], sec)
 
 
 if __name__ == "__main__":

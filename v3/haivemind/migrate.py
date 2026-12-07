@@ -7,6 +7,7 @@ rows: kept and recoverable, never searched (the index is always "memories where 
 import datetime, hashlib, json, random, time
 from pathlib import Path
 
+from .fleet import HIDDEN
 from .rooms import h
 
 PAGE = 500  # small pages: 2.x hits SQLite's variable limit on big collections
@@ -117,6 +118,23 @@ def import_tokens(store, config_json, skip=()):
         store.audit("token_add", None, "person", machine=machine, imported=True)
         done.append(machine)
     return done
+
+
+def demote(store, prefix, to=HIDDEN):
+    """Move live records whose content starts with prefix into category `to`: record, FTS and vector metadata.
+    The old category is kept in the record's metadata as demoted_from. Run after verify (verify checks source categories)."""
+    rows = store.db.execute("select id, category, meta from memories where deleted is null and category<>? and substr(content,1,?)=?",
+                            (to, len(prefix), prefix)).fetchall()
+    store.db.execute("begin")
+    for r in rows:
+        store.db.execute("update memories set category=?, meta=? where id=?", (to, json.dumps(json.loads(r["meta"]) | {"demoted_from": r["category"]}), r["id"]))
+        store.db.execute("update mem_fts set category=? where id=?", (to, r["id"]))
+    store.db.execute("commit")
+    ids = [r["id"] for r in rows]
+    for i in range(0, len(ids) if store.vec else 0, PAGE):
+        store.vec.update(ids=ids[i:i + PAGE], metadatas=[{"category": to}] * len(ids[i:i + PAGE]))
+    store.audit("demote", None, "person", prefix=prefix, to=to, records=len(ids))
+    return len(ids)
 
 
 def verify(store, chroma_dir, sample=500, log=print):

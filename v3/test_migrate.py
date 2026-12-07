@@ -62,5 +62,24 @@ class Migrate(unittest.TestCase):
         self.assertEqual(migrate._page(Col(), 0, True)["embeddings"], [[0.5], None])
 
 
+class Demote(unittest.TestCase):  # runs with or without the [vectors] extra
+    def test_demote_prefix_into_security(self):
+        s = fleet.Store(tempfile.mkdtemp(prefix="hvm-demote-test-"))
+        obs, keep = s.add("[OBS-MEM] AMOS stealer notes", "global"), s.add("AMOS deploy runbook", "global")
+        gone = s.add("[OBS-MEM] deleted one", "project"); s.delete(gone)
+        self.assertIn(obs, [x["id"] for x in s.search("AMOS stealer")["memories"]])  # found before the demotion
+        self.assertEqual(migrate.demote(s, "[OBS-MEM]"), 1)
+        self.assertEqual(migrate.demote(s, "[OBS-MEM]"), 0)  # idempotent
+        m = s.get(obs)
+        self.assertEqual((m["category"], m["metadata"]["demoted_from"]), ("security", "global"))
+        self.assertEqual(s.db.execute("select category from mem_fts where id=?", (obs,)).fetchone()[0], "security")
+        if s.vec:
+            self.assertEqual(s.vec.get(ids=[obs])["metadatas"][0]["category"], "security")
+        self.assertEqual([x["id"] for x in s.search("AMOS stealer")["memories"]], [keep])  # default search leaves security out
+        self.assertEqual([x["id"] for x in s.recent(limit=10)["memories"]], [keep])
+        self.assertEqual([x["id"] for x in s.search("AMOS stealer", category="security")["memories"]], [obs])
+        self.assertIsNone(s.get(gone))
+
+
 if __name__ == "__main__":
     unittest.main()

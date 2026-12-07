@@ -33,7 +33,7 @@ haivemind token list | revoke <machine>
 
 `connect` also installs a short HaiveMind skill (when to search, what to store, how sharing and handoffs work) where that agent loads skills, and prints the path: `~/.hermes/skills/haivemind/`, `~/.claude/skills/haivemind/`, `~/.omp/agent/skills/haivemind/` or `~/.codex/skills/haivemind/` (`HERMES_HOME`, `CLAUDE_CONFIG_DIR`, `PI_CODING_AGENT_DIR` and `CODEX_HOME` move them). Running it again is safe. It never replaces a file it did not write unless you pass `--force`; `--no-skill` skips it. For other clients, `connect json` points you at the same text as a plain `AGENTS.md` snippet.
 
-The agent gets 14 tools: `store_memory`, `search_memories`, `retrieve_memory`, `update_memory`, `delete_memory` (soft by default), `get_recent_memories`, `get_memory_stats`, `list_vault_contents`, `push_vault_file`, `pull_vault_file`, `inbox`, `share`, `handoff`, `update_handoff`. Any category string is accepted and kept as given.
+The agent gets 14 tools: `store_memory`, `search_memories`, `retrieve_memory`, `update_memory`, `delete_memory` (soft by default), `get_recent_memories`, `get_memory_stats`, `list_vault_contents`, `push_vault_file`, `pull_vault_file`, `inbox`, `share`, `handoff`, `update_handoff`. Any category string is accepted and kept as given. Category `security` is left out of default search and recent lists; ask for it with `category="security"`.
 
 To reach the server from other machines, keep it on loopback and put TLS in front, for example `tailscale serve`. If a proxy or container reaches it under another host name, add that name to `allowed_hosts` in `config.toml`.
 

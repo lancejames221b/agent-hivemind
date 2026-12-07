@@ -6,5 +6,6 @@ req = urllib.request.Request(url, json.dumps({"jsonrpc": "2.0", "id": 1, "method
                                               "params": {"name": tool, "arguments": args}}).encode(),
                              {"Authorization": "Bearer " + open(tokfile).read().strip(),
                               "Accept": "application/json, text/event-stream", "Content-Type": "application/json"})
-res = json.loads(urllib.request.urlopen(req, timeout=30).read())["result"]
+body = urllib.request.urlopen(req, timeout=30).read().decode()  # JSON, or SSE: take the last data: line
+res = json.loads(body if body.lstrip().startswith("{") else [x for x in body.splitlines() if x.startswith("data:")][-1][5:])["result"]
 print(json.dumps(res.get("structuredContent", {}).get("result") or json.loads(res["content"][0]["text"]), indent=1))

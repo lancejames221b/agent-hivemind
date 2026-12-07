@@ -156,6 +156,7 @@ def main(argv=None, prog="haivemind"):
     mg = sub.add_parser("migrate", help="one-shot import of a 2.x Chroma store (a cold copy of data/chroma) into a fresh data dir")
     mg.add_argument("--from-chroma", required=True); mg.add_argument("--tokens-from", help="2.x config.json: import its tokens as hashes")
     mg.add_argument("--skip-token", action="append", default=[], help="2.x token name not to import (repeatable)")
+    mg.add_argument("--demote-prefix", help="after verify, move live records whose content starts with this (e.g. '[OBS-MEM]') into category security")
     r = sub.add_parser("room").add_subparsers(dest="act", required=True)
     c = r.add_parser("create"); c.add_argument("name"); c.add_argument("--owner", required=True)
     r.add_parser("list")
@@ -258,7 +259,11 @@ def main(argv=None, prog="haivemind"):
             print(f"migrated {sum(c['source'] for c in counts.values())} records in {secs:.0f}s")
             if a.tokens_from:
                 print("tokens imported for:", ", ".join(migrate.import_tokens(S, a.tokens_from, a.skip_token)))
-            return 1 if migrate.verify(S, a.from_chroma) else 0
+            if migrate.verify(S, a.from_chroma):
+                return 1
+            if a.demote_prefix:
+                print(f"demoted {migrate.demote(S, a.demote_prefix)} records starting with {a.demote_prefix!r} into security")
+            return 0
         elif a.cmd == "console":
             from .console import LOGIN_MINUTES, login_code
             person(); print(f"Owner console, works once within {LOGIN_MINUTES} minutes:\nhttp://{cfg['listen']}/console/login/{login_code(store(cfg))}")

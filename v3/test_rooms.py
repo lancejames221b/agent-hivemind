@@ -16,7 +16,7 @@ def call(c, token, tool, **args):
                json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": args}})
     if r.status_code != 200:
         return r.status_code
-    res = r.json()["result"]
+    res = server.rpc(r.text)["result"]
     return res.get("structuredContent", {}).get("result") or json.loads(res["content"][0]["text"])
 
 
@@ -122,7 +122,7 @@ class Rooms(unittest.TestCase):
     def test_11_no_access_tools_in_mcp(self):
         r = self.c.post("/mcp", headers=HDR | {"Authorization": f"Bearer {self.owner}"},
                         json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
-        names = {t["name"] for t in r.json()["result"]["tools"]}
+        names = {t["name"] for t in server.rpc(r.text)["result"]["tools"]}
         self.assertEqual(names, {"inbox", "search_memories", "get_recent_memories", "retrieve_memory", "store_memory",
                                  "update_memory", "delete_memory", "handoff", "update_handoff"})
 
