@@ -93,7 +93,7 @@ class Console(unittest.TestCase):
         self.c.post("/console/rooms/gg/approve", data={"csrf": tok, "member": "bob", "code": self.check})
         self.assertEqual({m["name"]: m["status"] for m in self.R.members("gg")}["bob"], "active")
         page = self.c.get("/console/rooms/gg").text
-        self.assertIn(self.held, page); self.assertIn("def deploy():", page); self.assertIn("category:code", page)
+        self.assertIn(self.held, page); self.assertIn("def deploy():", page); self.assertIn("code category", page)
         r = self.c.post("/console/rooms/gg/share", data={"csrf": tok, "pending": self.held, "decision": "approve"})
         self.assertIn("Approved", r.text)
         self.assertEqual(self.R.db.execute("select status from pending where id=?", (self.held,)).fetchone()[0], "approved")
@@ -130,6 +130,14 @@ class Console(unittest.TestCase):
         self.assertEqual(self.c.post("/console/theme", data={"theme": "dark"}).status_code, 403)  # CSRF still required
         # no-referrer makes browsers send Origin: null on form POSTs, which the origin check refuses: every form breaks
         self.assertEqual(self.c.get("/console").headers["referrer-policy"], "same-origin")
+
+    def test_form_address_and_plain_held_reasons(self):
+        r = self.c.get("/console/rooms/gg/invite")
+        self.assertEqual(r.status_code, 404); self.assertIn("created from the room page", r.text); self.assertIn('href="/console/rooms/gg"', r.text)
+        self.assertIn("HaiveMind", self.c.get("/console/settings/token-add").text)
+        page = self.c.get("/console/rooms/gg").text
+        self.assertIn("wants to share a code memory", page); self.assertIn("It contains code", page)
+        self.assertNotIn("category:code", page); self.assertNotIn('"content":', page)
 
 if __name__ == "__main__":
     unittest.main()

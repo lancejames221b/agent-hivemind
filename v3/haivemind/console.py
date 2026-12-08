@@ -34,6 +34,37 @@ FAVICON = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><path fi
            '<circle fill="#fff" cx="16" cy="16" r="2.2"/></svg>')
 
 
+TYPES = {"url": "a web link", "email": "an email address", "file_path": "a file path", "internal_address": "an internal network address",
+         "code": "code", "secret": "something that looks like a secret", "text": "plain text"}
+
+
+def why(reason, who, pol):
+    """One held-share reason in words. Rule names come from rooms.Rooms.verdict."""
+    rule, _, arg = reason.partition(":")
+    return {"taint": f"{who} wrote it within {pol.get('taint_minutes', 30)} minutes of reading content another member put in this room, "
+                     "so it may repeat what they wrote. Check it before it is shared.",
+            "cap": f"{who} already shared {pol.get('max_auto_per_hour', 20)} things in the last hour, the most this room shares automatically.",
+            "outside_source": f"It came from outside your own fleet ({arg}).",
+            "category": f"This room asks you first before sharing anything in the {arg} category.",
+            "type": f"It contains {TYPES.get(arg, arg)}, and this room asks you first for that.",
+            "secret": f"It looks like it contains a secret ({arg}).",
+            "tag": f"It is tagged {arg}, which this room never shares.",
+            "too_large": "It is larger than this room allows."}.get(rule, reason)
+
+
+def held_summary(p):
+    """(headline, the text that would be shared) for a pending share."""
+    x, who = p["payload"], p["by_member"]
+    if p["kind"] == "handoff":
+        body = "\n\n".join(f"{k.replace('_', ' ').capitalize()}:\n{v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)}"
+                            for k, v in x.get("fields", {}).items() if v)
+        return f"{who} wants to hand off \u201c{x.get('title', '')}\u201d to {x.get('to', '')}", body
+    if p["kind"] == "update":
+        return f"{who} wants to change memory {x.get('memory_id', '')}", x.get("content") or ""
+    tags = ", ".join(x.get("tags") or [])
+    return f"{who} wants to share a {x.get('category', 'global')} memory" + (f" (tags: {tags})" if tags else ""), x.get("content", "")
+
+
 def theme_of(req):
     t = req.cookies.get(THEME)
     return t if t in ("light", "dark") else None
@@ -330,11 +361,15 @@ def mount(app, store, link, hosts, remote=False):
                       '<option value="reader">reader (read only)</option></select></div><button class="primary">Create invite</button>'
                       '<p class="hint">Creates a one-time link, valid 24 hours, shown once. Send it yourself. Access starts only after you approve the check code.</p>',
                       "invite pad")
+        try:
+            pol = R.policy(name)
+        except OSError:
+            pol = {}
         held = "".join(
-            f'<section class="card pad held"><div class="space-head"><strong>{e(p["kind"])} by {e(p["by_member"])}</strong>'
-            f'<span class="mono muted">{e(p["id"])} {when(p["created"])}</span></div><p>Held because: '
-            + " ".join(f'<span class="tag">{e(x)}</span>' for x in p["reasons"])
-            + f'</p><pre>{e(json.dumps(p["payload"], indent=2, ensure_ascii=False))}</pre>'
+            f'<section class="card pad held"><div class="space-head"><strong>{e(held_summary(p)[0])}</strong>'
+            f'<span class="mono muted">{e(p["id"])} {when(p["created"])}</span></div><p class="muted">Held for you because:</p><ul class="why">'
+            + "".join(f"<li>{e(why(x, p['by_member'], pol))}</li>" for x in p["reasons"])
+            + f'</ul><pre>{e(held_summary(p)[1])}</pre>'
             + form(s, base + "/share", hidden(pending=p["id"]) + '<button class="primary" name="decision" value="approve">Approve</button> '
                    '<button class="danger" name="decision" value="reject">Reject</button>') + "</section>"
             for p in R.pending_list(name)) or '<section class="card pad muted">Nothing held.</section>'
@@ -430,6 +465,14 @@ def mount(app, store, link, hosts, remote=False):
         except ValueError as x:
             return await settings(req, s, f, flash(str(x), True))
 
+    async def form_only(req, s, f):
+        parent = req.url.path.rsplit("/", 1)[0]
+        parent = parent if parent.count("/") >= 2 else "/console"
+        what = "An invite is created from the room page, with the form under Members." if req.url.path.endswith("/invite") else \
+            "This address only takes a submitted form."
+        return resp(layout("Nothing here", "", f'<h1>Nothing to open here</h1><section class="card pad"><p>{e(what)}</p>'
+                                              f'<p><a class="btn" href="{e(parent)}">Back</a></p></section>', s), 404)
+
     for path, fn, methods in (("/console", home, ["GET"]), ("/console/memories", memories, ["GET"]),
                               ("/console/memories/{mid}", memory, ["GET"]), ("/console/memories/{mid}/edit", mem_edit, ["POST"]),
                               ("/console/memories/{mid}/delete", mem_delete, ["POST"]), ("/console/rooms", rooms_page, ["GET"]),
@@ -438,6 +481,8 @@ def mount(app, store, link, hosts, remote=False):
                               ("/console/settings/{act}", settings_post, ["POST"]), ("/console/logout", logout, ["POST"]),
                               ("/console/theme", set_theme, ["POST"])):
         app.add_route(path, guard(fn), methods=methods)
+        if "GET" not in methods:  # someone opened a form address: a console page, not a bare 405
+            app.add_route(path, guard(form_only), methods=["GET"])
     app.add_route("/console/login/{code}", guard(login, False), methods=["GET"])
     app.add_route("/console/style.css", guard(css, False), methods=["GET"])
     app.add_route("/console/favicon.svg", guard(favicon, False), methods=["GET"])
@@ -479,7 +524,7 @@ h1{font-size:1.7rem;line-height:1.2;margin:0 0 22px;font-weight:700;letter-spaci
 h2{font-size:.74rem;text-transform:uppercase;letter-spacing:.1em;color:var(--muted);margin:34px 0 10px;font-weight:650}
 h3{font-size:.9rem;font-weight:550;margin:16px 0 6px;color:var(--muted)}
 .card{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);box-shadow:var(--shadow);overflow-x:auto}
-.card+.card{margin-top:12px}.pad{padding:18px 20px}
+.card+.card{margin-top:12px}.pad{padding:18px 20px}.pad>:first-child{margin-top:0}.pad>:last-child{margin-bottom:0}
 .grid{display:grid;grid-template-columns:1fr 1fr;gap:20px}
 .needs{border-left:0;background:linear-gradient(90deg,color-mix(in srgb,var(--honey-hi) 14%,var(--panel)),var(--panel) 45%);box-shadow:var(--shadow),inset 3px 0 0 var(--honey-hi)}
 .needs-row{display:flex;align-items:center;gap:16px;flex-wrap:wrap}.needs-row .what{flex:1;min-width:260px}
@@ -521,6 +566,7 @@ input:not([type=hidden]):focus,select:focus,textarea:focus{border-color:var(--ho
 textarea{width:100%;font:13px/1.5 var(--mono)}
 pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.55 var(--mono);margin:0}
 pre.once{margin:10px 0;padding:12px 14px;border:1px dashed var(--honey);border-radius:8px;background:var(--sunk);user-select:all}
+.why{margin:4px 0 0;padding-left:20px}.why li+li{margin-top:4px}
 .held pre{margin:12px 0;padding:12px 14px;background:var(--sunk);border:1px solid var(--line);border-radius:8px}
 .flash{padding:11px 16px;border:1px solid color-mix(in srgb,var(--ok) 35%,transparent);background:color-mix(in srgb,var(--ok) 8%,var(--panel));border-radius:10px;margin:0 0 16px}
 .flash.err{border-color:color-mix(in srgb,var(--danger) 40%,transparent);background:color-mix(in srgb,var(--danger) 8%,var(--panel));color:var(--danger)}
