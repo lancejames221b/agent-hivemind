@@ -112,5 +112,24 @@ class Console(unittest.TestCase):
         self.assertNotIn("hvm_f_", self.c.get("/console/settings").text)
 
 
+    def test_theme_switch_every_page(self):
+        tok = csrf(self.c.get("/console").text)
+        r = self.c.post("/console/theme", data={"csrf": tok, "theme": "dark", "back": "/console/audit"}, follow_redirects=False)
+        self.assertEqual((r.status_code, r.headers["location"]), (303, "/console/audit"))
+        self.c.cookies.set(console.THEME, "dark")
+        for path in ("/console", "/console/memories", "/console/rooms", "/console/rooms/gg", "/console/audit", "/console/settings"):
+            self.assertIn('data-theme="dark"', self.c.get(path).text, path)
+        anon = client(); anon.cookies.set(console.THEME, "dark")
+        self.assertIn('data-theme="dark"', anon.get("/console").text)  # signed-out page too
+        r = self.c.post("/console/theme", data={"csrf": tok, "theme": "system", "back": "https://evil.example/"}, follow_redirects=False)
+        self.assertEqual(r.headers["location"], "/console")  # never off-site
+        self.c.cookies.delete(console.THEME)
+        self.assertNotIn("data-theme", self.c.get("/console").text)  # system preference decides
+        css = self.c.get("/console/style.css").text
+        self.assertIn(":root[data-theme=dark]", css); self.assertIn(":root:not([data-theme=light])", css)
+        self.assertEqual(self.c.post("/console/theme", data={"theme": "dark"}).status_code, 403)  # CSRF still required
+        # no-referrer makes browsers send Origin: null on form POSTs, which the origin check refuses: every form breaks
+        self.assertEqual(self.c.get("/console").headers["referrer-policy"], "same-origin")
+
 if __name__ == "__main__":
     unittest.main()

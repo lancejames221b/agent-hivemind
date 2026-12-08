@@ -13,6 +13,7 @@ from .rooms import Denied, Rooms, h
 
 ACTOR = "console"
 COOKIE = "hvm_console"
+THEME = "hvm_theme"  # light | dark; absent = follow the system
 SESSION_HOURS = 12
 LOGIN_MINUTES = 5
 PAGE = 25
@@ -22,10 +23,20 @@ create table if not exists console_login(code_hash text primary key, expires rea
 create table if not exists console_session(sid_hash text primary key, csrf text not null, expires real not null);
 """
 HDRS = {"Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'",
-        "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff", "Referrer-Policy": "same-origin", "Cache-Control": "no-store",
         "X-Frame-Options": "DENY"}
 NAV = (("Home", ""), ("Memories", "/memories"), ("Rooms", "/rooms"), ("Audit", "/audit"), ("Settings", "/settings"))
 e = html.escape
+LOGO = ('<svg class="logo" viewBox="0 0 32 32" aria-hidden="true"><path class="hx" d="M16 2 28.1 9v14L16 30 3.9 23V9z"/>'
+        '<path class="hi" d="M16 9.5 21.6 12.75v6.5L16 22.5l-5.6-3.25v-6.5z"/><circle class="hc" cx="16" cy="16" r="2.2"/></svg>')
+FAVICON = ('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><path fill="#C98A12" d="M16 2 28.1 9v14L16 30 3.9 23V9z"/>'
+           '<path fill="none" stroke="#fff" stroke-width="2" d="M16 9.5 21.6 12.75v6.5L16 22.5l-5.6-3.25v-6.5z"/>'
+           '<circle fill="#fff" cx="16" cy="16" r="2.2"/></svg>')
+
+
+def theme_of(req):
+    t = req.cookies.get(THEME)
+    return t if t in ("light", "dark") else None
 
 
 def q(s):
@@ -72,14 +83,23 @@ def table(heads, rows, empty="Nothing here."):
             + "".join(rows) + "</tbody></table>")
 
 
-def layout(title, cur, body, s=None, band=""):
+def theme_switch(s):
+    cur = s.get("theme") or "system"
+    btns = "".join(f'<button name="theme" value="{v}" aria-pressed="{str(v == cur).lower()}" title="{t}">{t}</button>'
+                   for v, t in (("system", "Auto"), ("light", "Light"), ("dark", "Dark")))
+    return form(s, "/console/theme", hidden(back=s.get("path", "/console")) + f'<span class="seg" role="group" aria-label="Theme">{btns}</span>', "inline")
+
+
+def layout(title, cur, body, s=None, band="", theme=None):
+    theme = (s or {}).get("theme") or theme
     nav = "".join(f'<a href="/console{p}"{" aria-current=page" if n == cur else ""}>{n}</a>' for n, p in NAV)
-    out = form(s, "/console/logout", "<button>Sign out</button>", "inline") if s else ""
-    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>HaiveMind console: {e(title)}</title><link rel="stylesheet" href="/console/style.css"></head><body>
-<header class="bar"><div class="bar-in"><a class="mark" href="/console">H<b>ai</b>veMind</a><nav aria-label="Console">{nav}</nav>
-<span class="host mono">{e(socket.gethostname())}</span>{out}</div></header>{band}<main>{body}</main>
-<footer>HaiveMind {e(__version__)} console. Owner only. Room content is written by other people: it is shown, never run.</footer>
+    out = (theme_switch(s) + form(s, "/console/logout", '<button class="quiet">Sign out</button>', "inline")) if s else ""
+    return f"""<!doctype html><html lang="en"{f' data-theme="{theme}"' if theme else ""}><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark">
+<title>{e(title)} · HaiveMind</title><link rel="icon" href="/console/favicon.svg" type="image/svg+xml"><link rel="stylesheet" href="/console/style.css"></head><body>
+<header class="bar"><div class="bar-in"><a class="mark" href="/console">{LOGO}<span>H<b>ai</b>veMind</span></a><nav aria-label="Console">{nav}</nav>
+<span class="host mono" title="This machine"><span class="live" aria-hidden="true"></span>{e(socket.gethostname())}</span>{out}</div></header>{band}<main>{body}</main>
+<footer><span class="fmark">{LOGO}HaiveMind {e(__version__)}</span><span>Owner only. Room content is written by other people: it is shown, never run.</span></footer>
 </body></html>"""
 
 
@@ -112,9 +132,9 @@ def mount(app, store, link, hosts, remote=False):
             peer = req.client.host if req.client else ""
             proxied = any(k in req.headers for k in ("x-forwarded-for", "forwarded", "tailscale-user-login"))
             if not remote and (peer not in ("127.0.0.1", "::1") or proxied):
-                return resp(layout("Refused", "", "<h1>The console answers loopback clients only</h1>"), 403)
+                return resp(layout("Refused", "", "<h1>The console answers loopback clients only</h1>", theme=theme_of(req)), 403)
             if not host_ok(req.headers.get("host", "")):
-                return resp(layout("Refused", "", "<h1>Unknown Host header</h1>"), 403)
+                return resp(layout("Refused", "", "<h1>Unknown Host header</h1>", theme=theme_of(req)), 403)
             if not auth:
                 return await fn(req)
             sid = req.cookies.get(COOKIE, "")
@@ -122,8 +142,8 @@ def mount(app, store, link, hosts, remote=False):
                                    (h(sid), time.time())).fetchone() if sid else None
             if not row:
                 return resp(layout("Signed out", "", "<h1>Signed out</h1><p>Run <span class=mono>haivemind console</span> "
-                                                     "in a terminal on this machine for a one-time login link.</p>"), 401)
-            s, f = {"csrf": row["csrf"], "sid": sid}, {}
+                                                     "in a terminal on this machine for a one-time login link.</p>", theme=theme_of(req)), 401)
+            s, f = {"csrf": row["csrf"], "sid": sid, "theme": theme_of(req), "path": req.url.path + (f"?{req.url.query}" if req.url.query else "")}, {}
             if req.method == "POST":
                 origin = req.headers.get("origin")
                 if origin and origin != f"{req.url.scheme}://{req.headers['host']}":
@@ -143,7 +163,7 @@ def mount(app, store, link, hosts, remote=False):
                             (now, h(req.path_params["code"]), now)).rowcount != 1:
             store.audit("console_login_fail", None, ACTOR)
             return resp(layout("Login", "", "<h1>This login link is not valid</h1><p class=muted>It was used or it expired. "
-                                            "Run <span class=mono>haivemind console</span> for a new one.</p>"), 403)
+                                            "Run <span class=mono>haivemind console</span> for a new one.</p>", theme=theme_of(req)), 403)
         sid = secrets.token_urlsafe(32)
         store.db.execute("delete from console_session where expires<?", (now,))
         store.db.execute("insert into console_session values(?,?,?)", (h(sid), secrets.token_urlsafe(24), now + SESSION_HOURS * 3600))
@@ -161,6 +181,19 @@ def mount(app, store, link, hosts, remote=False):
 
     async def css(req):
         return Response(CSS, media_type="text/css", headers=HDRS)
+
+    async def favicon(req):
+        return Response(FAVICON, media_type="image/svg+xml", headers=HDRS)
+
+    async def set_theme(req, s, f):
+        back = f.get("back", "")
+        r = RedirectResponse(back if back.startswith("/console") else "/console", 303, headers=HDRS)  # same-site paths only
+        if f.get("theme") in ("light", "dark"):
+            r.set_cookie(THEME, f["theme"], 400 * 86400, path="/console", httponly=True, samesite="strict",
+                         secure=req.url.scheme == "https")
+        else:
+            r.delete_cookie(THEME, path="/console")
+        return r
 
     # ---------- shared fragments ----------
     def mem_rows(ms):
@@ -402,59 +435,98 @@ def mount(app, store, link, hosts, remote=False):
                               ("/console/memories/{mid}/delete", mem_delete, ["POST"]), ("/console/rooms", rooms_page, ["GET"]),
                               ("/console/rooms/{room}", room, ["GET"]), ("/console/rooms/{room}/{act}", room_post, ["POST"]),
                               ("/console/audit", audit, ["GET"]), ("/console/settings", settings, ["GET"]),
-                              ("/console/settings/{act}", settings_post, ["POST"]), ("/console/logout", logout, ["POST"])):
+                              ("/console/settings/{act}", settings_post, ["POST"]), ("/console/logout", logout, ["POST"]),
+                              ("/console/theme", set_theme, ["POST"])):
         app.add_route(path, guard(fn), methods=methods)
     app.add_route("/console/login/{code}", guard(login, False), methods=["GET"])
     app.add_route("/console/style.css", guard(css, False), methods=["GET"])
+    app.add_route("/console/favicon.svg", guard(favicon, False), methods=["GET"])
 
 
-CSS = """:root{--ink:#14171A;--paper:#FAFAF7;--panel:#FFFFFF;--line:#D9D8D2;--muted:#5E646B;--honey:#8F5A00;--room:#0F6B6B;--danger:#A4262C;--ok:#2E6B3E;
---on-solid:#FFFFFF;--sans:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;--mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace}
-@media (prefers-color-scheme:dark){:root{--ink:#E6E4DE;--paper:#111315;--panel:#181B1E;--line:#2C3035;--muted:#9AA1A8;--honey:#E0A840;--room:#5CC2BD;
---danger:#F08A8E;--ok:#7CC98F;--on-solid:#111315}}
-*{box-sizing:border-box}html{font-size:15px}body{margin:0;background:var(--paper);color:var(--ink);font-family:var(--sans);line-height:1.45}
-a{color:inherit}.mono{font-family:var(--mono);font-size:.93em}.muted{color:var(--muted)}
-header.bar{border-bottom:1px solid var(--line);background:var(--panel)}
-.bar-in{max-width:1040px;margin:0 auto;padding:0 20px;display:flex;align-items:center;gap:28px;height:52px}
-.mark{font-weight:650;letter-spacing:.01em;text-decoration:none}.mark b{color:var(--honey);font-weight:650}
-nav{display:flex;gap:4px;flex:1}nav a{text-decoration:none;padding:6px 10px;border-radius:4px;color:var(--muted)}
-nav a[aria-current=page]{color:var(--ink);box-shadow:inset 0 -2px 0 var(--ink);border-radius:0}nav a:hover{color:var(--ink)}.host{color:var(--muted)}
-main{max-width:1040px;margin:0 auto;padding:24px 20px 56px}
-h1{font-size:1.25rem;margin:0 0 18px;font-weight:650}h3{font-size:.9rem;font-weight:500;margin:16px 0 6px;color:var(--muted)}
-h2{font-size:.8rem;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);margin:28px 0 8px;font-weight:600}
-.card{background:var(--panel);border:1px solid var(--line);border-radius:6px;overflow-x:auto}.card+.card{margin-top:10px}.pad{padding:14px 16px}
-.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
-@media (max-width:720px){.grid{grid-template-columns:1fr}nav{overflow-x:auto}.host{display:none}}
-.needs{border-left:3px solid var(--honey)}.needs-row{display:flex;align-items:center;gap:16px;flex-wrap:wrap}.needs-row .what{flex:1;min-width:260px}
-button,.btn{font:inherit;padding:6px 12px;border-radius:4px;border:1px solid var(--line);background:var(--panel);color:var(--ink);cursor:pointer;text-decoration:none;display:inline-block}
-button.primary{background:var(--honey);border-color:var(--honey);color:var(--on-solid);font-weight:600}
-button.danger{color:var(--danger);border-color:var(--danger)}
+LIGHT = ("--ink:#15171A;--paper:#F6F5F1;--panel:#FFFFFF;--sunk:#F1EFE9;--line:#E3E0D8;--line2:#D2CEC3;--muted:#5F646B;"
+         "--honey:#8F5A00;--honey-hi:#D9930D;--room:#0F6B6B;--danger:#A4262C;--ok:#2E6B3E;--on-solid:#FFFFFF;"
+         "--glow:rgba(217,147,13,.13);--shadow:0 1px 2px rgba(20,23,26,.05),0 8px 24px -12px rgba(20,23,26,.12);color-scheme:light")
+DARK = ("--ink:#ECEAE4;--paper:#0D0F11;--panel:#15181B;--sunk:#1A1E22;--line:#24292E;--line2:#343A41;--muted:#9AA1A8;"
+        "--honey:#EBB24C;--honey-hi:#F6CB73;--room:#5CC2BD;--danger:#F08A8E;--ok:#7CC98F;--on-solid:#16130C;"
+        "--glow:rgba(235,178,76,.08);--shadow:0 1px 2px rgba(0,0,0,.5),0 10px 28px -14px rgba(0,0,0,.8);color-scheme:dark")
+# One palette per theme. data-theme (cookie) wins; without it the system preference decides.
+CSS = f""":root{{{LIGHT};--sans:"Inter var",Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;--mono:ui-monospace,"SF Mono","JetBrains Mono",Menlo,Consolas,monospace;--r:12px}}
+:root[data-theme=dark]{{{DARK}}}
+@media (prefers-color-scheme:dark){{:root:not([data-theme=light]){{{DARK}}}}}
+""" + """*{box-sizing:border-box}html{font-size:15px;-webkit-text-size-adjust:100%}
+body{margin:0;min-height:100vh;display:flex;flex-direction:column;color:var(--ink);font-family:var(--sans);line-height:1.5;
+  font-feature-settings:"cv11","ss01";-webkit-font-smoothing:antialiased;
+  background:radial-gradient(1100px 380px at 50% -160px,var(--glow),transparent 70%) no-repeat,var(--paper)}
+a{color:inherit;text-underline-offset:3px;text-decoration-color:var(--line2)}a:hover{text-decoration-color:currentColor}
+.mono{font-family:var(--mono);font-size:.9em}.muted{color:var(--muted)}td,.facts,dl.facts{font-variant-numeric:tabular-nums}
+::selection{background:var(--glow)}
+header.bar{position:sticky;top:0;z-index:5;border-bottom:1px solid var(--line);
+  background:color-mix(in srgb,var(--panel) 82%,transparent);backdrop-filter:saturate(1.4) blur(12px)}
+.bar-in{max-width:1080px;margin:0 auto;padding:0 24px;display:flex;align-items:center;gap:22px;height:60px}
+.mark{display:flex;align-items:center;gap:9px;font-weight:700;font-size:1.06rem;letter-spacing:-.015em;text-decoration:none}.mark b{color:var(--honey);font-weight:700}
+.logo{width:26px;height:26px;flex:none;filter:drop-shadow(0 2px 6px var(--glow))}.logo .hx{fill:var(--honey-hi)}
+.logo .hi{fill:none;stroke:var(--on-solid);stroke-width:2;stroke-linejoin:round}.logo .hc{fill:var(--on-solid)}
+nav{display:flex;gap:2px;flex:1}
+nav a{text-decoration:none;padding:6px 12px;border-radius:8px;color:var(--muted);font-weight:500;transition:background .12s,color .12s}
+nav a:hover{color:var(--ink);background:var(--sunk)}nav a[aria-current=page]{color:var(--ink);background:var(--sunk);box-shadow:inset 0 0 0 1px var(--line)}
+.host{display:inline-flex;align-items:center;gap:7px;color:var(--muted);font-size:.8rem;padding:4px 10px;border:1px solid var(--line);border-radius:999px;background:var(--panel)}
+.live{width:7px;height:7px;border-radius:50%;background:var(--ok);box-shadow:0 0 0 3px color-mix(in srgb,var(--ok) 22%,transparent)}
+.seg{display:inline-flex;padding:2px;border:1px solid var(--line);border-radius:9px;background:var(--sunk)}
+.seg button{border:0;background:transparent;padding:3px 9px;border-radius:7px;font-size:.8rem;color:var(--muted);box-shadow:none}
+.seg button:hover{color:var(--ink);background:transparent}.seg button[aria-pressed=true]{background:var(--panel);color:var(--ink);box-shadow:0 1px 2px rgba(0,0,0,.12),inset 0 0 0 1px var(--line)}
+main{flex:1;width:100%;max-width:1080px;margin:0 auto;padding:34px 24px 64px}
+h1{font-size:1.7rem;line-height:1.2;margin:0 0 22px;font-weight:700;letter-spacing:-.025em}
+h2{font-size:.74rem;text-transform:uppercase;letter-spacing:.1em;color:var(--muted);margin:34px 0 10px;font-weight:650}
+h3{font-size:.9rem;font-weight:550;margin:16px 0 6px;color:var(--muted)}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--r);box-shadow:var(--shadow);overflow-x:auto}
+.card+.card{margin-top:12px}.pad{padding:18px 20px}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:20px}
+.needs{border-left:0;background:linear-gradient(90deg,color-mix(in srgb,var(--honey-hi) 14%,var(--panel)),var(--panel) 45%);box-shadow:var(--shadow),inset 3px 0 0 var(--honey-hi)}
+.needs-row{display:flex;align-items:center;gap:16px;flex-wrap:wrap}.needs-row .what{flex:1;min-width:260px}
+button,.btn{font:inherit;font-size:.92rem;font-weight:550;padding:7px 14px;border-radius:8px;border:1px solid var(--line2);background:var(--panel);color:var(--ink);
+  cursor:pointer;text-decoration:none;display:inline-block;box-shadow:0 1px 1px rgba(0,0,0,.04);transition:background .12s,border-color .12s,transform .06s}
+button:hover,.btn:hover{background:var(--sunk);border-color:var(--muted)}button:active{transform:translateY(1px)}
+button.quiet{border-color:transparent;background:transparent;box-shadow:none;color:var(--muted)}button.quiet:hover{color:var(--ink)}
+button.primary{background:linear-gradient(180deg,color-mix(in srgb,var(--honey) 82%,#fff),var(--honey));border-color:var(--honey);color:var(--on-solid);font-weight:650;
+  box-shadow:0 1px 0 rgba(255,255,255,.25) inset,0 2px 8px -2px color-mix(in srgb,var(--honey) 55%,transparent)}
+button.primary:hover{filter:brightness(1.06)}
+button.danger{color:var(--danger);border-color:color-mix(in srgb,var(--danger) 45%,transparent)}
+button.danger:hover{background:color-mix(in srgb,var(--danger) 10%,var(--panel));border-color:var(--danger)}
 button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible{outline:2px solid var(--honey);outline-offset:2px}
 .space-head{display:flex;align-items:baseline;justify-content:space-between;gap:12px;margin-bottom:10px}
-.tag{font-size:.72rem;text-transform:uppercase;letter-spacing:.08em;padding:2px 7px;border-radius:3px;border:1px solid currentColor;vertical-align:middle}
+.tag{font-size:.68rem;font-weight:650;text-transform:uppercase;letter-spacing:.08em;padding:2px 8px;border-radius:999px;vertical-align:middle;
+  border:1px solid color-mix(in srgb,currentColor 35%,transparent);background:color-mix(in srgb,currentColor 9%,transparent)}
 .tag.fleet{color:var(--muted)}.tag.room{color:var(--room)}
-dl.facts{margin:0;display:grid;grid-template-columns:auto 1fr;gap:4px 18px}dl.facts dt{color:var(--muted)}dl.facts dd{margin:0;overflow-wrap:anywhere}
-.ok{color:var(--ok)}.bad{color:var(--danger);font-weight:600}
-table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:8px 12px;border-top:1px solid var(--line);vertical-align:top}
-thead th{border-top:0;font-size:.78rem;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);font-weight:600}
-td.t{white-space:nowrap;font-family:var(--mono);font-size:.9em;color:var(--muted)}td.act{text-align:right;white-space:nowrap}
-.dot{display:inline-block;width:8px;height:8px;border-radius:2px;margin-right:7px;background:var(--muted)}.dot.room{background:var(--room)}
-.roomlink{color:var(--room);text-decoration:none;font-weight:600}.roomlink:hover{text-decoration:underline}
-.roomband{border-bottom:1px solid var(--line);border-top:3px solid var(--room);background:var(--panel)}
-.roomband-in{max-width:1040px;margin:0 auto;padding:16px 20px;display:flex;gap:20px;flex-wrap:wrap}.roomband h1{margin:0 0 6px}.roomband .left{flex:1}
-.crumb{color:var(--muted);text-decoration:none;font-weight:400}.facts{display:flex;gap:22px;flex-wrap:wrap;color:var(--muted)}.facts b{color:var(--ink);font-weight:500}
-.state{font-size:.78rem;padding:2px 8px;border-radius:10px;border:1px solid currentColor;white-space:nowrap}
+dl.facts{margin:0;display:grid;grid-template-columns:auto 1fr;gap:7px 22px}dl.facts dt{color:var(--muted)}dl.facts dd{margin:0;overflow-wrap:anywhere;font-weight:550}
+.ok{color:var(--ok)}.bad{color:var(--danger);font-weight:650}
+table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:11px 16px;border-top:1px solid var(--line);vertical-align:middle}
+thead th{border-top:0;background:var(--sunk);font-size:.7rem;text-transform:uppercase;letter-spacing:.08em;color:var(--muted);font-weight:650;padding-top:9px;padding-bottom:9px}
+tbody tr{transition:background .1s}tbody tr:hover{background:color-mix(in srgb,var(--sunk) 70%,transparent)}
+td a{text-decoration:none}td a:hover{text-decoration:underline}
+td.t{white-space:nowrap;font-family:var(--mono);font-size:.84em;color:var(--muted)}td.act{text-align:right;white-space:nowrap}
+.dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:8px;background:var(--muted)}.dot.room{background:var(--room);box-shadow:0 0 0 3px color-mix(in srgb,var(--room) 20%,transparent)}
+.roomlink{color:var(--room);text-decoration:none;font-weight:650}.roomlink:hover{text-decoration:underline}
+.roomband{border-bottom:1px solid var(--line);background:linear-gradient(180deg,color-mix(in srgb,var(--room) 10%,var(--panel)),var(--panel));box-shadow:inset 0 3px 0 var(--room)}
+.roomband-in{max-width:1080px;margin:0 auto;padding:22px 24px;display:flex;gap:20px;flex-wrap:wrap}.roomband h1{margin:0 0 8px}.roomband .left{flex:1}.roomband+main{padding-top:6px}
+.crumb{color:var(--muted);text-decoration:none;font-weight:500}.crumb:hover{color:var(--ink)}
+.facts{display:flex;gap:24px;flex-wrap:wrap;color:var(--muted)}.facts b{color:var(--ink);font-weight:550}
+.state{font-size:.75rem;font-weight:600;padding:2px 9px;border-radius:999px;white-space:nowrap;border:1px solid color-mix(in srgb,currentColor 35%,transparent);background:color-mix(in srgb,currentColor 10%,transparent)}
 .state.active,.state.done{color:var(--ok)}.state.open,.state.pending{color:var(--honey)}.state.claimed{color:var(--room)}.state.revoked{color:var(--danger)}
-form.inline{display:inline}form.invite,.toolbar{display:flex;gap:12px;align-items:flex-end;flex-wrap:wrap}form.invite{border-top:1px solid var(--line)}
-.toolbar{margin-bottom:14px}.stack>*+*{margin-top:10px}.row{display:flex;gap:16px;flex-wrap:wrap}
-label{display:block;font-size:.8rem;color:var(--muted);margin-bottom:3px}.hint{flex-basis:100%;color:var(--muted);font-size:.88rem;margin:0}
-input:not([type=hidden]),select,textarea{font:inherit;padding:6px 9px;border:1px solid var(--line);border-radius:4px;background:var(--paper);color:var(--ink)}
-textarea{width:100%;font:13px/1.45 var(--mono)}
-pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.45 var(--mono);margin:0}
-pre.once{margin:10px 0;padding:10px;border:1px dashed var(--honey);border-radius:4px;user-select:all}
-.held pre{margin:10px 0;padding:10px;background:var(--paper);border:1px solid var(--line);border-radius:4px}
-.flash{padding:10px 14px;border-left:3px solid var(--ok);background:var(--panel);border-radius:4px;margin:0 0 14px}.flash.err{border-color:var(--danger);color:var(--danger)}
-.pager{display:flex;justify-content:space-between;border-top:1px solid var(--line)}details summary{cursor:pointer}
-.who{font-weight:600}.arrow{color:var(--muted);padding:0 4px}
-footer{max-width:1040px;margin:0 auto;padding:0 20px 32px;color:var(--muted);font-size:.85rem}
+form.inline{display:inline}form.invite,.toolbar{display:flex;gap:12px;align-items:flex-end;flex-wrap:wrap}form.invite{border-top:1px solid var(--line);background:var(--sunk)}
+.toolbar{margin-bottom:16px}.stack>*+*{margin-top:12px}.row{display:flex;gap:16px;flex-wrap:wrap}
+label{display:block;font-size:.78rem;font-weight:550;color:var(--muted);margin-bottom:4px}.hint{flex-basis:100%;color:var(--muted);font-size:.86rem;margin:0}
+input:not([type=hidden]),select,textarea{font:inherit;padding:7px 11px;border:1px solid var(--line2);border-radius:8px;background:var(--panel);color:var(--ink);
+  transition:border-color .12s,box-shadow .12s}
+input:not([type=hidden]):focus,select:focus,textarea:focus{border-color:var(--honey);box-shadow:0 0 0 3px var(--glow);outline:0}
+textarea{width:100%;font:13px/1.5 var(--mono)}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.55 var(--mono);margin:0}
+pre.once{margin:10px 0;padding:12px 14px;border:1px dashed var(--honey);border-radius:8px;background:var(--sunk);user-select:all}
+.held pre{margin:12px 0;padding:12px 14px;background:var(--sunk);border:1px solid var(--line);border-radius:8px}
+.flash{padding:11px 16px;border:1px solid color-mix(in srgb,var(--ok) 35%,transparent);background:color-mix(in srgb,var(--ok) 8%,var(--panel));border-radius:10px;margin:0 0 16px}
+.flash.err{border-color:color-mix(in srgb,var(--danger) 40%,transparent);background:color-mix(in srgb,var(--danger) 8%,var(--panel));color:var(--danger)}
+.pager{display:flex;justify-content:space-between;align-items:center;padding:10px 16px;border-top:1px solid var(--line)}details summary{cursor:pointer}
+.who{font-weight:650}.arrow{color:var(--muted);padding:0 4px}
+footer{max-width:1080px;width:100%;margin:0 auto;padding:18px 24px 30px;color:var(--muted);font-size:.8rem;display:flex;gap:16px;justify-content:space-between;flex-wrap:wrap;border-top:1px solid var(--line)}
+.fmark{display:inline-flex;align-items:center;gap:7px;font-weight:600}.fmark .logo{width:16px;height:16px;filter:none}
+@media (max-width:760px){.grid{grid-template-columns:1fr}.bar-in{gap:12px;padding:0 14px}nav{overflow-x:auto}.host,.mark span{display:none}main{padding:24px 14px 48px}h1{font-size:1.4rem}}
 """
