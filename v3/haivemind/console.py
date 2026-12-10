@@ -65,6 +65,10 @@ def held_summary(p):
     return f"{who} wants to share a {x.get('category', 'global')} memory" + (f" (tags: {tags})" if tags else ""), x.get("content", "")
 
 
+def scheme(req):
+    return "https" if getattr(req.state, "tailnet", False) else req.url.scheme  # Serve terminates TLS, then speaks http to us
+
+
 def theme_of(req):
     t = req.cookies.get(THEME)
     return t if t in ("light", "dark") else None
@@ -144,8 +148,9 @@ def confirm(s, action, back, text, button, **fields):
                    f'<a class="btn" href="{e(back)}">Cancel</a>') + "</section>")
 
 
-def mount(app, store, link, hosts, remote=False):
-    """Add /console routes to the fleet app. remote=False: loopback clients only, no proxied requests."""
+def mount(app, store, link, hosts, remote=False, tailscale_users=()):
+    """Add /console routes to the fleet app. remote=False: loopback clients only, no proxied requests, except
+    requests Tailscale Serve proxies from one of tailscale_users (its Tailscale-User-Login header; never Funnel)."""
     store.db.executescript(SCHEMA)
     rooms_url = os.environ.get("HAIVEMIND_ROOMS_URL", "http://127.0.0.1:8910").rstrip("/")
     opened = []
@@ -162,7 +167,11 @@ def mount(app, store, link, hosts, remote=False):
         async def ep(req):
             peer = req.client.host if req.client else ""
             proxied = any(k in req.headers for k in ("x-forwarded-for", "forwarded", "tailscale-user-login"))
-            if not remote and (peer not in ("127.0.0.1", "::1") or proxied):
+            local = peer in ("127.0.0.1", "::1")
+            # Serve connects from loopback and sets the login of the tailnet user; Funnel (public) traffic has no login
+            req.state.tailnet = (local and req.headers.get("tailscale-user-login") in tailscale_users
+                                 and "tailscale-funnel-request" not in req.headers)
+            if not remote and not req.state.tailnet and (not local or proxied):
                 return resp(layout("Refused", "", "<h1>The console answers loopback clients only</h1>", theme=theme_of(req)), 403)
             if not host_ok(req.headers.get("host", "")):
                 return resp(layout("Refused", "", "<h1>Unknown Host header</h1>", theme=theme_of(req)), 403)
@@ -177,7 +186,7 @@ def mount(app, store, link, hosts, remote=False):
             s, f = {"csrf": row["csrf"], "sid": sid, "theme": theme_of(req), "path": req.url.path + (f"?{req.url.query}" if req.url.query else "")}, {}
             if req.method == "POST":
                 origin = req.headers.get("origin")
-                if origin and origin != f"{req.url.scheme}://{req.headers['host']}":
+                if origin and origin != f"{scheme(req)}://{req.headers['host']}":
                     return resp(layout("Refused", "", "<h1>Cross-origin form refused</h1>", s), 403)
                 if int(req.headers.get("content-length") or 0) > MAX_FORM:
                     return resp(layout("Refused", "", "<h1>Form too large</h1>", s), 413)
@@ -198,10 +207,10 @@ def mount(app, store, link, hosts, remote=False):
         sid = secrets.token_urlsafe(32)
         store.db.execute("delete from console_session where expires<?", (now,))
         store.db.execute("insert into console_session values(?,?,?)", (h(sid), secrets.token_urlsafe(24), now + SESSION_HOURS * 3600))
-        store.audit("console_login", None, ACTOR)
+        store.audit("console_login", None, ACTOR, **({"tailscale_user": req.headers["tailscale-user-login"]} if req.state.tailnet else {}))
         r = RedirectResponse("/console", 303, headers=HDRS)
         r.set_cookie(COOKIE, sid, SESSION_HOURS * 3600, path="/console", httponly=True, samesite="strict",
-                     secure=req.url.scheme == "https")
+                     secure=scheme(req) == "https")
         return r
 
     async def logout(req, s, f):
@@ -221,7 +230,7 @@ def mount(app, store, link, hosts, remote=False):
         r = RedirectResponse(back if back.startswith("/console") else "/console", 303, headers=HDRS)  # same-site paths only
         if f.get("theme") in ("light", "dark"):
             r.set_cookie(THEME, f["theme"], 400 * 86400, path="/console", httponly=True, samesite="strict",
-                         secure=req.url.scheme == "https")
+                         secure=scheme(req) == "https")
         else:
             r.delete_cookie(THEME, path="/console")
         return r

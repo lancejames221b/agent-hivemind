@@ -28,7 +28,8 @@ class Console(unittest.TestCase):
         owner_token = cls.R.create_room("gg", "alice").read_text().strip()
         cls.check = cls.R.redeem(cls.R.invite("gg", "bob"))[1]
         cls.held = cls.R.store(cls.R.resolve(owner_token), "def deploy():\n    pass", category="code")["pending_id"]
-        APP = fleet.app(cls.S, fleet.RoomLink(TMP + "/rooms", "http://127.0.0.1:9"), ["127.0.0.1:*", "localhost:*"])
+        APP = fleet.app(cls.S, fleet.RoomLink(TMP + "/rooms", "http://127.0.0.1:9"), ["127.0.0.1:*", "localhost:*", "box.example.ts.net"],
+                        console_tailscale_users=("owner@example.com",))
         cls.c = client().__enter__()
         r = cls.c.get(f"/console/login/{console.login_code(cls.S)}")
         cls.cookie = r.headers["set-cookie"]
@@ -138,6 +139,27 @@ class Console(unittest.TestCase):
         page = self.c.get("/console/rooms/gg").text
         self.assertIn("wants to share a code memory", page); self.assertIn("It contains code", page)
         self.assertNotIn("category:code", page); self.assertNotIn('"content":', page)
+
+    def test_tailscale_serve_owner_only(self):
+        ts = {"host": "box.example.ts.net", "x-forwarded-for": "100.64.0.9"}
+        anon = client()
+        for who in ("someone@example.com", None):  # another tailnet user, or no identity (tagged node)
+            hd = dict(ts, **({"tailscale-user-login": who} if who else {}))
+            self.assertEqual(anon.get(f"/console/login/{console.login_code(self.S)}", headers=hd).status_code, 403, who)
+        funnel = dict(ts, **{"tailscale-user-login": "owner@example.com", "tailscale-funnel-request": "?1"})
+        self.assertEqual(anon.get("/console", headers=funnel).status_code, 403)
+        self.assertEqual(client("100.64.0.9").get("/console", headers=dict(ts, **{"tailscale-user-login": "owner@example.com"})).status_code, 403)
+        me = dict(ts, **{"tailscale-user-login": "owner@example.com"})
+        r = anon.get(f"/console/login/{console.login_code(self.S)}", headers=me)
+        self.assertEqual(r.status_code, 303); self.assertIn("secure", r.headers["set-cookie"].lower())
+        c = client(); c.cookies.set(console.COOKIE, r.cookies[console.COOKIE])
+        page = c.get("/console", headers=me); self.assertEqual(page.status_code, 200)
+        tok = csrf(page.text)
+        ok = c.post("/console/theme", data={"csrf": tok, "theme": "dark"}, headers=dict(me, origin="https://box.example.ts.net"))
+        self.assertEqual(ok.status_code, 303)  # browser Origin is https through Serve
+        bad = c.post("/console/theme", data={"csrf": tok, "theme": "dark"}, headers=dict(me, origin="https://evil.example"))
+        self.assertEqual(bad.status_code, 403)
+        self.assertEqual(c.get("/console", headers=ts).status_code, 403)  # session cookie alone does not get past the guard
 
 if __name__ == "__main__":
     unittest.main()

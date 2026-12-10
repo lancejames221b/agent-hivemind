@@ -53,7 +53,7 @@ Your agent shares with `share(room, memory_ids=...)` and hands off work with `ha
 
 Other commands: `haivemind status`, `haivemind doctor`, `haivemind audit verify`, `haivemind audit tail [--rooms]`, `haivemind export [file]`, `haivemind import <file>`, `haivemind reindex`. Commands that grant or remove access refuse to run without a terminal. `haivemind-rooms` is kept as an alias for the rooms-only command set, where `serve` starts the rooms server.
 
-Owner console: `haivemind console` prints a one-time login link (5 minutes, single use) to `/console` on the fleet server: Home, Memories (search, edit, delete), Rooms (invite, approve by check code, renew, revoke, held shares), Audit, Settings (machine tokens, room policy). It answers loopback clients only unless `console_remote = true`; MCP tokens do not open it and its cookie does not open `/mcp`. Every change it makes is in the audit chain with actor `console`.
+Owner console: `haivemind console` prints a one-time login link (5 minutes, single use) to `/console` on the fleet server: Home, Memories (search, edit, delete), Rooms (invite, approve by check code, renew, revoke, held shares), Audit, Settings (machine tokens, room policy). It answers loopback clients only, plus requests Tailscale Serve forwards from the logins in `console_tailscale_users` (Funnel traffic is always refused), unless `console_remote = true`; MCP tokens do not open it and its cookie does not open `/mcp`. Every change it makes is in the audit chain with actor `console`.
 
 ## Security model
 

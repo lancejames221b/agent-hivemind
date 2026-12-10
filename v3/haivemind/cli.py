@@ -15,6 +15,7 @@ allowed_hosts = []           # extra Host headers to accept, e.g. ["host.docker.
 vectors = true               # hybrid search when installed with the [vectors] extra
 # vault_dir = "~/.haivemind/vault"
 # console_remote = false     # owner console at /console answers loopback only; true also allows other clients
+# console_tailscale_users = ["you@example.com"]  # also allow these logins through Tailscale Serve (never Funnel)
 
 [rooms]                      # a second process: haivemind serve --rooms. It never opens the fleet store.
 listen = "127.0.0.1:8910"
@@ -201,7 +202,7 @@ def main(argv=None, prog="haivemind"):
         host, port = hostport(cfg["listen"])
         hosts = ["127.0.0.1:*", "localhost:*", *cfg["allowed_hosts"]]
         return serve(store(cfg), RoomLink(rooms_dir, f"http://{cfg['rooms']['listen']}"), a.host or host, a.port or port, hosts,
-                     cfg.get("console_remote", False))
+                     cfg.get("console_remote", False), tuple(cfg.get("console_tailscale_users", [])))
     if a.cmd == "doctor":
         return doctor(cfg)
 
