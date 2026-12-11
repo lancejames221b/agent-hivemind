@@ -215,7 +215,7 @@ def mount(app, store, link, hosts, remote=False, tailscale_users=()):
 
     async def logout(req, s, f):
         store.db.execute("delete from console_session where sid_hash=?", (h(s["sid"]),))
-        r = resp(layout("Signed out", "", "<h1>Signed out</h1>"))
+        r = resp(layout("Signed out", "", "<h1>Signed out</h1>", theme=s["theme"]))
         r.delete_cookie(COOKIE, path="/console")
         return r
 
