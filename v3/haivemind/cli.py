@@ -41,7 +41,8 @@ def config():
     r["public_url"] = os.environ.get("HAIVEMIND_ROOMS_URL") or r["public_url"]
     os.environ.setdefault("HAIVEMIND_ROOMS_DIR", str(Path(r["data_dir"]).expanduser()))
     os.environ.setdefault("HAIVEMIND_ROOMS_URL", r["public_url"])
-    os.environ.setdefault("HAIVEMIND_ROOMS_HOSTS", ",".join(["127.0.0.1:*", "localhost:*", *r["allowed_hosts"]]))
+    # the fleet's room link calls http://<rooms listen>/mcp, so that Host must pass too (e.g. listen = "0.0.0.0:8910")
+    os.environ.setdefault("HAIVEMIND_ROOMS_HOSTS", ",".join(["127.0.0.1:*", "localhost:*", r["listen"], *r["allowed_hosts"]]))
     return c
 
 

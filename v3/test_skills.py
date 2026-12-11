@@ -71,6 +71,14 @@ class Skills(unittest.TestCase):
             cli.main(["connect", "codex", "box3", "--no-skill"])
             self.assertEqual(Path(home, ".codex/skills/haivemind/SKILL.md").read_text(), "not ours")
 
+    def test_05_rooms_on_all_interfaces_accept_the_fleet_link_host(self):  # sim D1: listen 0.0.0.0 made the fleet's room calls 421
+        home, env = fake_home()
+        with env:
+            Path(home, "hvm").mkdir()
+            Path(home, "hvm/config.toml").write_text('[rooms]\nlisten = "0.0.0.0:8910"\n')
+            cli.config()
+            self.assertIn("0.0.0.0:8910", os.environ["HAIVEMIND_ROOMS_HOSTS"].split(","))
+
 
 if __name__ == "__main__":
     unittest.main()
