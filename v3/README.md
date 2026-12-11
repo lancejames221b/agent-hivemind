@@ -47,7 +47,7 @@ haivemind room approve proj bob            # after bob reads you the six-digit c
 haivemind room revoke proj bob             # the next call with bob's token gets 401
 ```
 
-Set `[rooms] public_url` to the address guests reach, and put TLS in front of port 8910. Bob installs nothing. He gets a URL and a token for his MCP client, and his agent sees 9 tools scoped to that one room.
+Set `[rooms] public_url` to the address guests reach, add its host name to `[rooms] allowed_hosts` (other Host headers get 421), and put TLS in front of port 8910. Bob installs nothing. He gets a URL and a token for his MCP client, and his agent sees 9 tools scoped to that one room.
 
 Your agent shares with `share(room, memory_ids=...)` and hands off work with `handoff(room, to, title, ...)`. Both take two steps. The first call returns a preview and a confirm code. The second call sends exactly that payload and nothing else. A room's share policy, `policy/<room>.toml` in the rooms data dir, decides what goes through, what waits for you (`haivemind share list`, `haivemind share approve <id>`), and what is refused. Secrets, private tags and some categories are refused. File paths, code and internal addresses wait for you by default. Room content never shows up in a fleet search. Your agent sees it only when it asks for a room.
 
