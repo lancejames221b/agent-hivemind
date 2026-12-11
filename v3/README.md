@@ -102,6 +102,8 @@ For rooms, add a second plist labelled `haivemind-rooms` that adds `--rooms`.
 
 The fleet keeps everything in `~/.local/share/haivemind`: `config.toml`, `fleet.db`, `vault/`. Override the location with `HAIVEMIND_HOME`. Rooms live in `~/.local/share/haivemind-rooms`: `rooms.db`, `policy/`, `owner-tokens/`.
 
+To back up, stop both servers and copy both directories. Restoring them on a new machine brings back memories, vault, machine tokens, rooms, guest seats and both audit chains; keep the same `public_url` so guests' tokens keep working. `haivemind export` writes memories only (no vault, tokens or rooms), for moving them into another fleet with `haivemind import`.
+
 ## Develop
 
 ```sh

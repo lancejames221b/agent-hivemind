@@ -454,7 +454,7 @@ def mount(app, store, link, hosts, remote=False, tailscale_users=()):
 {table(("Machine", "Created", "Last used", "From", ""), token_rows(s), "No tokens.")}{add}</section>
 <h2>Data</h2><section class="card pad"><dl class="facts"><dt>Fleet</dt><dd class="mono">{e(str(store.dir))}</dd>
 <dt>Rooms</dt><dd class="mono">{e(str(link.dir))}</dd><dt>Version</dt><dd>{e(__version__)}</dd>
-<dt>Backup</dt><dd class="mono">haivemind export backup.jsonl</dd></dl></section>
+<dt>Backup</dt><dd>Stop both servers, copy both directories above</dd><dt>Export memories</dt><dd class="mono">haivemind export backup.jsonl</dd></dl></section>
 <h2>Room share policy (read only; edit the file)</h2>{pol or '<section class="card pad muted">No rooms.</section>'}"""
         return resp(layout("Settings", "Settings", body, s))
 
