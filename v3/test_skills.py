@@ -79,6 +79,16 @@ class Skills(unittest.TestCase):
             cli.config()
             self.assertIn("0.0.0.0:8910", os.environ["HAIVEMIND_ROOMS_HOSTS"].split(","))
 
+    def test_06_archive_drops_the_owner_token_file(self):  # sim D5: a dead token file made every fleet inbox an auth failure
+        home, env = fake_home()
+        with env, mock.patch.dict(os.environ, {"HAIVEMIND_ROOMS_DIR": home + "/rooms"}), mock.patch.object(cli, "person", lambda: None), \
+                contextlib.redirect_stdout(io.StringIO()):
+            cli.main(["room", "create", "proj", "--owner", "alice"])
+            tok = Path(home, "rooms/owner-tokens/proj.token")
+            self.assertTrue(tok.exists())
+            cli.main(["room", "archive", "proj"])
+            self.assertFalse(tok.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

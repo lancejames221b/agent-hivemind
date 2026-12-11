@@ -293,6 +293,7 @@ def main(argv=None, prog="haivemind"):
                 person(); print(f"renewed {R.renew(a.room, a.member)} seat(s) for 90 days")
             elif a.act == "archive":
                 person(); R.db.execute("update rooms set archived=strftime('%s','now') where name=?", (a.room,))
+                (R.dir / "owner-tokens" / f"{a.room}.token").unlink(missing_ok=True)  # dead token: else every fleet inbox fails auth, then 429
                 R.audit("archive", a.room, "person"); print(f"{a.room} archived; every token for it is dead")
         elif a.cmd == "share":
             R = Rooms(rooms_dir)
