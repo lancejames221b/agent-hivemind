@@ -9,7 +9,8 @@ User=lj
 Group=lj
 WorkingDirectory=/home/generic/haivemind-mcp-server
 Environment=PYTHONPATH=/home/generic/haivemind-mcp-server/src
-Environment=HAIVEMIND_JWT_SECRET=cfccc737f768f7f8de4d5436da6535da5ca3f5f26df715978f4bd2f51932c68e
+# HAIVEMIND_JWT_SECRET comes from this file (0600, never committed). Generate: python3 -c "import secrets; print(secrets.token_urlsafe(64))"
+EnvironmentFile=-/etc/haivemind/haivemind.env
 ExecStart=/home/generic/haivemind-mcp-server/venv/bin/python /home/generic/haivemind-mcp-server/src/remote_mcp_server.py --host 0.0.0.0 --port 8900
 Restart=always
 RestartSec=10

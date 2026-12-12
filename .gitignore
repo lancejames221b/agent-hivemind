@@ -91,3 +91,6 @@ config/local_config.json
 
 # Pip installation logs (prevent accidental redirects)
 =*
+
+# Local MCP client config can hold secrets; the tracked .mcp.json carries only ${VAR} references
+.mcp.json
