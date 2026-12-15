@@ -4,6 +4,14 @@ HaiveMind is private, self-hosted memory for your AI agents, shared across your 
 It also hosts rooms: a room is a shared space for one collaboration, where another person's agent can read, write and pick up handoffs. Nothing else of yours is in it.
 It is one Python package and one SQLite file per process. It has no cloud service and no telemetry.
 
+## Guides
+
+- [Get started in 5 minutes](https://github.com/lancejames221b/haivemind/blob/main/docs/getting-started.md)
+- [Add another machine](https://github.com/lancejames221b/haivemind/blob/main/docs/add-a-machine.md)
+- [Share with someone else's agent](https://github.com/lancejames221b/haivemind/blob/main/docs/share-with-someone.md)
+- [Run HaiveMind as a service](https://github.com/lancejames221b/haivemind/blob/main/docs/run-as-a-service.md)
+- [When something is off](https://github.com/lancejames221b/haivemind/blob/main/docs/troubleshooting.md)
+
 ## Quickstart
 
 Requires Python 3.11 or later.
@@ -31,7 +39,7 @@ haivemind connect json laptop     # generic {"mcpServers": {...}} for any MCP cl
 haivemind token list | revoke <machine>
 ```
 
-`connect` also installs a short HaiveMind skill (when to search, what to store, how sharing and handoffs work) where that agent loads skills, and prints the path: `~/.hermes/skills/haivemind/`, `~/.claude/skills/haivemind/`, `~/.omp/agent/skills/haivemind/` or `~/.codex/skills/haivemind/` (`HERMES_HOME`, `CLAUDE_CONFIG_DIR`, `PI_CODING_AGENT_DIR` and `CODEX_HOME` move them). Running it again is safe. It never replaces a file it did not write unless you pass `--force`; `--no-skill` skips it. For other clients, `connect json` points you at the same text as a plain `AGENTS.md` snippet.
+`connect` also installs a short agent skill. Details: [Add another machine](https://github.com/lancejames221b/haivemind/blob/main/docs/add-a-machine.md).
 
 The agent gets 14 tools: `store_memory`, `search_memories`, `retrieve_memory`, `update_memory`, `delete_memory` (soft by default), `get_recent_memories`, `get_memory_stats`, `list_vault_contents`, `push_vault_file`, `pull_vault_file`, `inbox`, `share`, `handoff`, `update_handoff`. Any category string is accepted and kept as given. Category `security` is left out of default search and recent lists; ask for it with `category="security"`.
 
@@ -49,11 +57,11 @@ haivemind room revoke proj bob             # the next call with bob's token gets
 
 Set `[rooms] public_url` to the address guests reach, add its host name to `[rooms] allowed_hosts` (other Host headers get 421), and put TLS in front of port 8910. Bob installs nothing. He gets a URL and a token for his MCP client, and his agent sees 9 tools scoped to that one room.
 
-Your agent shares with `share(room, memory_ids=...)` and hands off work with `handoff(room, to, title, ...)`. Both take two steps. The first call returns a preview and a confirm code. The second call sends exactly that payload and nothing else. A note on `update_handoff` is previewed the same way. A room's share policy, `policy/<room>.toml` in the rooms data dir, decides what goes through, what waits for you (`haivemind share list`, `haivemind share approve <id>`), and what is refused. Secrets, private tags and some categories are refused. File paths, code and internal addresses wait for you by default. Room content never shows up in a fleet search. Your agent sees it only when it asks for a room.
+Sharing takes two steps, a preview and a confirm, and the room's share policy decides what goes through, what waits for you and what is refused. A note on `update_handoff` is previewed the same way. Walkthrough: [Share with someone else's agent](https://github.com/lancejames221b/haivemind/blob/main/docs/share-with-someone.md).
 
 ## Owner console
 
-`haivemind console` prints a one-time login link (5 minutes, single use) to `/console` on the fleet server: Home, Memories (search, edit, delete), Rooms (invite, approve by check code, renew, revoke, held shares), Audit, Settings (machine tokens, room policy). It answers loopback clients only, plus requests Tailscale Serve forwards from the logins in `console_tailscale_users` (Funnel traffic is always refused), unless `console_remote = true`; MCP tokens do not open it and its cookie does not open `/mcp`. Every change it makes is in the audit chain with actor `console`.
+The console needs a login: every page answers 401 until you open a one-time link. `haivemind console` prints a one-time login link (5 minutes, single use) to `/console` on the fleet server: Home, Memories (search, edit, delete), Rooms (invite, approve by check code, renew, revoke, held shares), Audit, Settings (machine tokens, room policy). It answers loopback clients only, plus requests Tailscale Serve forwards from the logins in `console_tailscale_users` (Funnel traffic is always refused), unless `console_remote = true`; MCP tokens do not open it and its cookie does not open `/mcp`. Every change it makes is in the audit chain with actor `console`.
 
 ## Other commands
 
@@ -71,36 +79,7 @@ Your agent shares with `share(room, memory_ids=...)` and hands off work with `ha
 
 ## Run it as a service
 
-Linux, systemd user unit, `~/.config/systemd/user/haivemind.service`:
-
-```ini
-[Unit]
-Description=HaiveMind fleet
-[Service]
-ExecStart=%h/.local/bin/haivemind serve
-Restart=on-failure
-UMask=0077
-[Install]
-WantedBy=default.target
-```
-
-Copy it to `haivemind-rooms.service` with `ExecStart=%h/.local/bin/haivemind serve --rooms` for rooms. Then run `systemctl --user enable --now haivemind haivemind-rooms` and `loginctl enable-linger $USER`.
-
-Sandboxing the rooms process needs a **system** unit. On Ubuntu 24.04, AppArmor blocks unprivileged user namespaces, so a user unit silently ignores `InaccessiblePaths=`. Use `contrib/systemd/haivemind-rooms.service`: it hides the fleet store from the rooms process and sets `HAIVEMIND_HOME` to the rooms dir, which the process needs once the fleet dir is hidden.
-
-macOS, `~/Library/LaunchAgents/haivemind.plist`. Load it with `launchctl load ~/Library/LaunchAgents/haivemind.plist`:
-
-```xml
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0"><dict>
-  <key>Label</key><string>haivemind</string>
-  <key>ProgramArguments</key><array><string>/Users/YOU/.local/bin/haivemind</string><string>serve</string></array>
-  <key>RunAtLoad</key><true/><key>KeepAlive</key><true/>
-</dict></plist>
-```
-
-For rooms, add a second plist labelled `haivemind-rooms` that adds `--rooms`.
+Unit files for systemd and launchd: [Run it as a service](https://github.com/lancejames221b/haivemind/blob/main/docs/run-as-a-service.md) and `contrib/systemd/`.
 
 ## Files
 
