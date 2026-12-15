@@ -1,12 +1,12 @@
 """One runnable check for the rooms service: python -m unittest -v test_rooms (from v3/)."""
-import json, os, re, tempfile, time, unittest
+import json, os, re, tempfile, threading, time, unittest
 from unittest import mock
 
 os.environ["HAIVEMIND_ROOMS_DIR"] = tempfile.mkdtemp(prefix="hvm-rooms-test-")
 os.environ["HAIVEMIND_ROOMS_HOSTS"] = "testserver,testserver:*,127.0.0.1:*"
 
 from starlette.testclient import TestClient  # noqa: E402
-from haivemind import server  # noqa: E402
+from haivemind import rooms as rooms_mod, server  # noqa: E402
 from haivemind.rooms import Denied  # noqa: E402
 
 HDR = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json"}
@@ -164,6 +164,22 @@ class Rooms(unittest.TestCase):
             self.assertEqual(codes[-1], 429)
         self.assertIsInstance(call(self.c, self.owner, "inbox"), dict)
         server.fails.clear(); server.calls.clear()
+
+    def test_16_audit_chain_two_writers(self):
+        d = tempfile.mkdtemp(prefix="hvm-audit-test-")
+        a, b = rooms_mod.Rooms(d), rooms_mod.Rooms(d)
+
+        def writer(r):
+            for i in range(200):
+                r.audit("t", "r", "a", n=i)
+
+        ts = [threading.Thread(target=writer, args=(x,)) for x in (a, b)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join()
+        self.assertTrue(a.audit_verify()[0])
+        self.assertEqual(a.db.execute("select count(*) from audit").fetchone()[0], 400)
 
 
 if __name__ == "__main__":

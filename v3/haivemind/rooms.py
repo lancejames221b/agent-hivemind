@@ -105,11 +105,21 @@ class Denied(Exception):
 class Audited:
     """Hash-chained audit log on self.db. Ids and counts only, never content. Shared by fleet and rooms."""
     def audit(self, event, room=None, actor=None, **detail):
-        last = self.db.execute("select hash from audit order by seq desc limit 1").fetchone()
-        prev = last["hash"] if last else "0" * 64
-        ts, d = time.time(), json.dumps(detail, sort_keys=True)
-        self.db.execute("insert into audit(ts,room,actor,event,detail,prev,hash) values(?,?,?,?,?,?,?)",
-                        (ts, room, actor, event, d, prev, h(f"{prev}|{ts}|{room}|{actor}|{event}|{d}")))
+        own = not self.db.in_transaction
+        if own:  # reading the last hash and adding the row is one step, also against another process on the same file
+            self.db.execute("begin immediate")
+        try:
+            last = self.db.execute("select hash from audit order by seq desc limit 1").fetchone()
+            prev = last["hash"] if last else "0" * 64
+            ts, d = time.time(), json.dumps(detail, sort_keys=True)
+            self.db.execute("insert into audit(ts,room,actor,event,detail,prev,hash) values(?,?,?,?,?,?,?)",
+                            (ts, room, actor, event, d, prev, h(f"{prev}|{ts}|{room}|{actor}|{event}|{d}")))
+        except BaseException:
+            if own:
+                self.db.execute("rollback")
+            raise
+        if own:
+            self.db.execute("commit")
 
     def audit_verify(self):
         prev = "0" * 64
