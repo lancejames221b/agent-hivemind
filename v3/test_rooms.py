@@ -160,7 +160,7 @@ class Rooms(unittest.TestCase):
         server.fails.clear(); server.calls.clear()
         with mock.patch.object(server, "REQ_LIMIT", 5):
             codes = [call(self.c, self.bob, "inbox") for _ in range(6)]
-            self.assertEqual(codes[:5], [codes[0]] * 5)
+            self.assertTrue(all(isinstance(x, dict) and x.get("you") == "bob" for x in codes[:5]))
             self.assertEqual(codes[-1], 429)
         self.assertIsInstance(call(self.c, self.owner, "inbox"), dict)
         server.fails.clear(); server.calls.clear()

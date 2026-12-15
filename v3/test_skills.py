@@ -91,7 +91,7 @@ class Skills(unittest.TestCase):
 
     def test_07_doctor_flags_an_open_vault(self):
         home, env = fake_home()
-        with env, contextlib.redirect_stdout(io.StringIO()):
+        with env, mock.patch.dict(os.environ, {"HAIVEMIND_ROOMS_DIR": home + "/rooms"}), contextlib.redirect_stdout(io.StringIO()):
             cli.main(["init", "--machine", "first"])
             v = Path(home, "hvm/vault")
             v.mkdir(exist_ok=True)
