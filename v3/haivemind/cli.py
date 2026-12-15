@@ -14,6 +14,7 @@ listen = "127.0.0.1:8900"    # keep loopback; put TLS (Tailscale Serve, a revers
 allowed_hosts = []           # extra Host headers to accept, e.g. ["host.docker.internal:8900"]
 vectors = true               # hybrid search when installed with the [vectors] extra
 # vault_dir = "~/.haivemind/vault"
+# owner = "Your name"        # shown in the console header
 # console_remote = false     # owner console at /console answers loopback only; true also allows other clients
 # console_tailscale_users = ["you@example.com"]  # also allow these logins through Tailscale Serve (never Funnel)
 
@@ -32,7 +33,11 @@ def home():
 def config():
     c = tomllib.loads(CONFIG.format(rooms_dir=DATA_HOME / "haivemind-rooms"))
     p = home() / "config.toml"
-    if p.exists():
+    try:
+        ok = p.exists()
+    except PermissionError:  # a sandboxed unit that hides the fleet dir: no config there, not a crash
+        ok = False
+    if ok:
         f = tomllib.loads(p.read_text())
         c["rooms"] |= f.pop("rooms", {})
         c |= f
@@ -206,7 +211,7 @@ def main(argv=None, prog="haivemind"):
         host, port = hostport(cfg["listen"])
         hosts = ["127.0.0.1:*", "localhost:*", *cfg["allowed_hosts"]]
         return serve(store(cfg), RoomLink(rooms_dir, f"http://{cfg['rooms']['listen']}"), a.host or host, a.port or port, hosts,
-                     cfg.get("console_remote", False), tuple(cfg.get("console_tailscale_users", [])))
+                     cfg.get("console_remote", False), tuple(cfg.get("console_tailscale_users", [])), cfg.get("owner", "Owner"))
     if a.cmd == "doctor":
         return doctor(cfg)
 

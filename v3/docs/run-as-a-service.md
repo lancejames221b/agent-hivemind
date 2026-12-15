@@ -15,7 +15,7 @@ WantedBy=default.target
 
 Copy it to `haivemind-rooms.service` with `ExecStart=%h/.local/bin/haivemind serve --rooms` for rooms. Then run `systemctl --user enable --now haivemind haivemind-rooms` and `loginctl enable-linger $USER`.
 
-Sandboxing the rooms process needs a **system** unit. On Ubuntu 24.04, AppArmor blocks unprivileged user namespaces, so a user unit silently ignores `InaccessiblePaths=`. Use `contrib/systemd/haivemind-rooms.service`: it hides the fleet store from the rooms process and sets `HAIVEMIND_HOME` to the rooms dir, which the process needs once the fleet dir is hidden.
+Sandboxing the rooms process needs a **system** unit. On Ubuntu 24.04, AppArmor blocks unprivileged user namespaces, so a user unit silently ignores `InaccessiblePaths=`. Use `contrib/systemd/haivemind-rooms.service`: it hides the fleet store from the rooms process and sets `HAIVEMIND_HOME` to the rooms dir, which the process needs once the fleet dir is hidden. Without it the rooms process looks for `config.toml` in the hidden fleet dir. It now starts with defaults instead of crashing with a permission error, but it then ignores the fleet's config, so keep `HAIVEMIND_HOME` set.
 
 macOS, `~/Library/LaunchAgents/haivemind.plist`. Load it with `launchctl load ~/Library/LaunchAgents/haivemind.plist`:
 

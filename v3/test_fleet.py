@@ -162,5 +162,21 @@ class Fleet(unittest.TestCase):
         self.assertIn("note", done)
 
 
+class MaskedConfig(unittest.TestCase):
+    def test_config_survives_an_unreadable_home(self):
+        """A sandboxed unit that hides the fleet dir used to crash the rooms process at start (EACCES on config.toml)."""
+        from haivemind import cli
+        root = tempfile.mkdtemp(prefix="hvm-masked-test-")
+        os.makedirs(root + "/hidden/sub"); os.chmod(root + "/hidden", 0)
+        old = os.environ.get("HAIVEMIND_HOME"); os.environ["HAIVEMIND_HOME"] = root + "/hidden/sub"
+        try:
+            if os.access(root + "/hidden/sub", os.R_OK | os.X_OK):
+                self.skipTest("permissions not enforced (running as root)")
+            self.assertEqual(cli.config()["listen"], "127.0.0.1:8900")  # defaults, no PermissionError
+        finally:
+            os.chmod(root + "/hidden", 0o700)
+            os.environ.pop("HAIVEMIND_HOME") if old is None else os.environ.__setitem__("HAIVEMIND_HOME", old)
+
+
 if __name__ == "__main__":
     unittest.main()

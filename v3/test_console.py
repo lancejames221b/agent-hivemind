@@ -1,5 +1,5 @@
 """One runnable check for the owner console: python -m unittest -v test_console."""
-import os, re, tempfile, time, unittest
+import os, re, socket, tempfile, time, unittest
 
 TMP = tempfile.mkdtemp(prefix="hvm-console-test-")
 os.environ["HAIVEMIND_ROOMS_URL"] = "http://127.0.0.1:8910"
@@ -29,7 +29,7 @@ class Console(unittest.TestCase):
         cls.check = cls.R.redeem(cls.R.invite("gg", "bob"))[1]
         cls.held = cls.R.store(cls.R.resolve(owner_token), "def deploy():\n    pass", category="code")["pending_id"]
         APP = fleet.app(cls.S, fleet.RoomLink(TMP + "/rooms", "http://127.0.0.1:9"), ["127.0.0.1:*", "localhost:*", "box.example.ts.net"],
-                        console_tailscale_users=("owner@example.com",))
+                        console_tailscale_users=("owner@example.com",), owner="Alex")
         cls.c = client().__enter__()
         r = cls.c.get(f"/console/login/{console.login_code(cls.S)}")
         cls.cookie = r.headers["set-cookie"]
@@ -143,6 +143,55 @@ class Console(unittest.TestCase):
         page = self.c.get("/console/rooms/gg").text
         self.assertIn("wants to share a code memory", page); self.assertIn("It contains code", page)
         self.assertNotIn("category:code", page); self.assertNotIn('"content":', page)
+
+    def test_owner_header_and_machine_in_settings(self):
+        home = self.c.get("/console").text
+        bar = home.split("</header>")[0]
+        self.assertIn("Alex", bar); self.assertNotIn(socket.gethostname(), bar)  # the owner, not a machine name
+        self.assertIn(socket.gethostname(), self.c.get("/console/settings").text)  # the machine name lives in Settings
+        self.assertIn("Owner", console.layout("x", "", "", {"csrf": "c", "owner": "Owner"}).split("</header>")[0])
+
+    def test_new_user_explanations(self):
+        home = self.c.get("/console").text
+        self.assertIn("shared memory for your AI agents", home); self.assertIn('href="/console/help"', home)
+        r = self.c.get("/console/help"); self.assertEqual(r.status_code, 200)
+        for need in ("Two surfaces", "Your agents", "This console", "Add a machine", "Share with someone else"):
+            self.assertIn(need, r.text)
+        self.assertEqual(client().get("/console/help").status_code, 401)  # help is for the signed-in owner
+        st = self.c.get("/console/settings").text
+        self.assertIn("haivemind connect", st); self.assertIn("legacy-", st); self.assertIn("carried over", st)
+
+    def test_add_machine_shows_connect_line(self):
+        tok = csrf(self.c.get("/console/settings").text)
+        r = self.c.post("/console/settings/token-add", data={"csrf": tok, "machine": "studio"}, headers={"origin": BASE})
+        self.assertEqual(r.status_code, 200)
+        self.assertRegex(r.text, r"claude mcp add --transport http haivemind http://127\.0\.0\.1:8900/mcp --header")
+        self.assertIn("On studio, in Claude Code", r.text)
+
+    def test_memory_page_hides_raw_metadata(self):
+        mid = self.S.add("a note", category="global", machine="m1")
+        self.S.update(mid, "a note, edited", None, None, None, None, "m1")
+        page = self.c.get(f"/console/memories/{mid}").text
+        self.assertIn("<summary>Raw metadata</summary>", page)
+        self.assertNotRegex(page, r"<dt>Metadata</dt>")
+        self.assertNotIn("&quot;update_history&quot;", page.split("<summary>Raw metadata</summary>")[0])
+
+    def test_audit_in_sentences(self):
+        self.S.audit("token_add", None, "legacy-generic", machine="laptop")
+        self.S.audit("console_login", None, "console")
+        page = self.c.get("/console/audit").text
+        self.assertIn("A machine token was added for laptop.", page); self.assertIn("Signed in to the console.", page)
+        self.assertIn("generic (token carried over from 2.x)", page); self.assertIn("You, in this console", page)
+        self.assertNotIn("<td class=\"mono muted\">{}</td>", page); self.assertNotIn(">{}<", page)  # no empty detail dumps
+        self.assertIn("<summary>Raw</summary>", page)  # raw detail is folded away, not gone
+        self.assertEqual(console.sentence("brand_new_event", None, {}), "Brand new event.")
+        self.assertIn("bob opened an invite in gg.", page); self.assertNotIn("None", page.split("<main>")[1])
+
+    def test_settings_policy_in_words_with_file_folded(self):
+        page = self.c.get("/console/settings").text
+        self.assertNotIn("<h3 class=\"mono\">/", page)  # no full path as a heading
+        self.assertIn("<summary>Advanced: where the data lives</summary>", page)
+        self.assertIn("Room gg", page)
 
     def test_tailscale_serve_owner_only(self):
         ts = {"host": "box.example.ts.net", "x-forwarded-for": "100.64.0.9"}

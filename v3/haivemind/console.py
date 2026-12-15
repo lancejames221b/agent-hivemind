@@ -26,7 +26,7 @@ create table if not exists console_session(sid_hash text primary key, csrf text 
 HDRS = {"Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'",
         "X-Content-Type-Options": "nosniff", "Referrer-Policy": "same-origin", "Cache-Control": "no-store",
         "X-Frame-Options": "DENY"}
-NAV = (("Home", ""), ("Memories", "/memories"), ("Rooms", "/rooms"), ("Audit", "/audit"), ("Settings", "/settings"))
+NAV = (("Home", ""), ("Memories", "/memories"), ("Rooms", "/rooms"), ("Audit", "/audit"), ("Settings", "/settings"), ("Help", "/help"))
 e = html.escape
 LOGO = ('<svg class="logo" viewBox="0 0 32 32" aria-hidden="true"><path class="hx" d="M16 2 28.1 9v14L16 30 3.9 23V9z"/>'
         '<path class="hi" d="M16 9.5 21.6 12.75v6.5L16 22.5l-5.6-3.25v-6.5z"/><circle class="hc" cx="16" cy="16" r="2.2"/></svg>')
@@ -99,6 +99,58 @@ def snip(s, n=160):
     return s if len(s) <= n else s[:n] + "…"
 
 
+ACTORS = {"person": "You, at a terminal", "console": "You, in this console"}
+
+
+def who_is(actor):
+    if not actor:
+        return "Someone without a valid token"
+    if actor in ACTORS:
+        return ACTORS[actor]
+    if actor.startswith("legacy-"):
+        return f"{actor[7:]} (token carried over from 2.x)"
+    return actor
+
+
+def sentence(ev, room, d, actor=None):
+    """One audit event as a sentence. Ids and counts only: the audit log never holds content."""
+    n, w = (lambda k: d.get(k)), (f" in {room}" if room else "")
+    m = n("member")
+    return {"auth_fail": "A request with a bad or missing token was refused.",
+            "console_link": "A one-time console login link was made.",
+            "console_login": "Signed in to the console.",
+            "console_login_fail": "A console login link that was not valid was tried.",
+            "token_add": f"A machine token was added for {n('machine')}" + (" (carried over from 2.x)." if n("imported") else "."),
+            "token_revoke": f"The token for {n('machine')} was revoked.",
+            "write": f"A memory was saved{w}.", "update": f"A memory was changed{w}.",
+            "delete": f"A memory was deleted{w}.", "hard_delete": f"A memory was erased for good{w}.",
+            "import": f"{n('rows')} memories were imported.",
+            "vault_push": f"A file was saved to the vault ({n('file')}).",
+            "share": f"{n('stored')} of {n('items')} memories were shared{w}.",
+            "handoff": f"A handoff was sent{w}.", "handoff_status": f"A handoff{w} was marked {n('status')}.",
+            "migrate": f"{n('records')} records were migrated from a 2.x store.",
+            "demote": f"{n('records')} memories were moved to {n('to')}.",
+            "room_create": f"The room {room} was created.", "archive": f"The room {room} was archived. Every token for it stopped working.",
+            "invite": f"{m} was invited{w} as a {n('role')}.", "redeem": f"{who_is(actor) if actor else 'Someone'} opened an invite{w}.",
+            "redeem_fail": "An invite link that was not valid was tried.", "approve": f"{m} was approved{w}.",
+            "approve_fail": f"A wrong check code was entered for {m}{w}.",
+            "revoke": f"{m} was removed{w}.", "renew": f"{m}'s access{w} was renewed.",
+            "pending_approve": f"A held share{w} was approved.", "pending_reject": f"A held share{w} was rejected.",
+            "refused": f"A share{w} was refused by the room's rules.", "pending": f"A share{w} was held for your approval.",
+            "read": f"Room content was read{w}."}.get(ev, ev.replace("_", " ").capitalize() + ".")
+
+
+def raw_detail(d):
+    """Nothing when the event carries no detail; otherwise the raw JSON, folded away."""
+    if not d or d.strip() in ("{}", "null"):
+        return ""
+    try:
+        d = json.dumps(json.loads(d), indent=2, ensure_ascii=False)
+    except ValueError:
+        pass
+    return f"<details><summary>Raw</summary><pre>{e(d)}</pre></details>"
+
+
 def flash(msg, err=False):
     return f'<p class="flash{" err" if err else ""}" role="status">{e(msg)}</p>' if msg else ""
 
@@ -110,6 +162,24 @@ def form(s, action, inner, cls=""):
 
 def hidden(**kw):
     return "".join(f'<input type="hidden" name="{k}" value="{e(str(v))}">' for k, v in kw.items())
+
+
+POLICY_WORDS = {"taint_minutes": ("Hold a share written within this many minutes of reading another member's content", "minutes"),
+                "max_auto_per_hour": ("Most things one member shares automatically in an hour", ""),
+                "never_share_tags": ("Tags that are never shared", ""), "auto_share": ("Share without asking", ""),
+                "ask_for_types": ("Ask first when a share contains", ""), "ask_for_categories": ("Ask first for these categories", ""),
+                "secret": ("Content that looks like a secret", ""), "default": ("When no rule applies, a share is", ""), "max_bytes": ("Largest share allowed", "bytes")}
+
+
+def policy_facts(path):
+    try:
+        import tomllib
+        d = tomllib.loads(path.read_text())
+    except (OSError, ValueError):
+        return ""
+    rows = "".join(f"<dt>{e(POLICY_WORDS.get(k, (k.replace('_', ' ').capitalize(), ''))[0])}</dt><dd>{e(str(v) if not isinstance(v, list) else ', '.join(map(str, v)) or 'none')} "
+                   f"{e(POLICY_WORDS.get(k, ('', ''))[1])}</dd>" for k, v in d.items() if not isinstance(v, dict))
+    return f'<dl class="facts">{rows}</dl>' if rows else ""
 
 
 def table(heads, rows, empty="Nothing here."):
@@ -129,12 +199,14 @@ def theme_switch(s):
 def layout(title, cur, body, s=None, band="", theme=None):
     theme = (s or {}).get("theme") or theme
     nav = "".join(f'<a href="/console{p}"{" aria-current=page" if n == cur else ""}>{n}</a>' for n, p in NAV)
+    who = (f'<span class="host" title="You are signed in as the owner of this HaiveMind"><span class="live" aria-hidden="true"></span>'
+           f'{e(s["owner"])}</span>') if s and s.get("owner") else ""
     out = (theme_switch(s) + form(s, "/console/logout", '<button class="quiet">Sign out</button>', "inline")) if s else ""
     return f"""<!doctype html><html lang="en"{f' data-theme="{theme}"' if theme else ""}><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light dark">
 <title>{e(title)} · HaiveMind</title><link rel="icon" href="/console/favicon.svg" type="image/svg+xml"><link rel="stylesheet" href="/console/style.css"></head><body>
 <header class="bar"><div class="bar-in"><a class="mark" href="/console">{LOGO}<span>H<b>ai</b>veMind</span></a><nav aria-label="Console">{nav}</nav>
-<span class="host mono" title="This machine"><span class="live" aria-hidden="true"></span>{e(socket.gethostname())}</span>{out}</div></header>{band}<main>{body}</main>
+{who}{out}</div></header>{band}<main>{body}</main>
 <footer><span class="fmark">{LOGO}HaiveMind {e(__version__)}</span><span>Owner only. Room content is written by other people: it is shown, never run.</span></footer>
 </body></html>"""
 
@@ -149,7 +221,7 @@ def confirm(s, action, back, text, button, **fields):
                    f'<a class="btn" href="{e(back)}">Cancel</a>') + "</section>")
 
 
-def mount(app, store, link, hosts, remote=False, tailscale_users=()):
+def mount(app, store, link, hosts, remote=False, tailscale_users=(), owner="Owner"):
     """Add /console routes to the fleet app. remote=False: loopback clients only, no proxied requests, except
     requests Tailscale Serve proxies from one of tailscale_users (its Tailscale-User-Login header; never Funnel)."""
     store.db.executescript(SCHEMA)
@@ -184,7 +256,7 @@ def mount(app, store, link, hosts, remote=False, tailscale_users=()):
             if not row:
                 return resp(layout("Signed out", "", "<h1>Signed out</h1><p>Run <span class=mono>haivemind console</span> "
                                                      "in a terminal on this machine for a one-time login link.</p>", theme=theme_of(req)), 401)
-            s, f = {"csrf": row["csrf"], "sid": sid, "theme": theme_of(req), "path": req.url.path + (f"?{req.url.query}" if req.url.query else "")}, {}
+            s, f = {"csrf": row["csrf"], "sid": sid, "owner": owner, "theme": theme_of(req), "path": req.url.path + (f"?{req.url.query}" if req.url.query else "")}, {}
             if req.method == "POST":
                 origin = req.headers.get("origin")
                 if origin and origin != f"{scheme(req)}://{req.headers['host']}":
@@ -277,7 +349,10 @@ def mount(app, store, link, hosts, remote=False, tailscale_users=()):
                 needs.append(f'<section class="card pad needs">{r["n"]} share(s) held in <a class="roomlink" href="/console/rooms/{q(r["room"])}">'
                              f'{e(r["room"])}</a>, waiting for you to approve or reject.</section>')
         last = store.recent(limit=1)["memories"]
-        body = "<h1>Home</h1>" + (("<h2>Needs you</h2>" + "".join(needs)) if needs else "") + f"""
+        about = ('<section class="card pad about"><strong>What this is.</strong> HaiveMind is the shared memory for your AI agents. Your agents '
+                 'write and read memories through their connection to it; this console is where you, the owner, watch, search, approve '
+                 'shares and manage rooms. <a href="/console/help">How it fits together</a></section>')
+        body = "<h1>Home</h1>" + about + (("<h2>Needs you</h2>" + "".join(needs)) if needs else "") + f"""
 <div class="grid"><div><h2>Fleet</h2><section class="card pad"><div class="space-head"><strong>Your machines</strong><span class="tag fleet">Private</span></div>
 <dl class="facts"><dt>Memories</dt><dd>{st['total_memories']:,} in {len(st['categories'])} categories</dd><dt>Deleted</dt><dd>{st['deleted']:,}</dd>
 <dt>Machines</dt><dd>{len(st['machines'])}</dd><dt>Last write</dt><dd>{when(last[0]['updated_at']) if last else '-'}</dd><dt>Search</dt><dd>{e(st['search'])}</dd></dl></section></div>
@@ -311,6 +386,8 @@ def mount(app, store, link, hosts, remote=False, tailscale_users=()):
         if not m:
             return resp(layout("Not found", "Memories", f"<h1>No such memory</h1>{msg}", s), 404)
         url = f"/console/memories/{q(m['id'])}"
+        hist = m["metadata"].get("update_history") if isinstance(m["metadata"], dict) else None
+        edits = f"<dt>Edits</dt><dd>{len(hist)} since it was saved</dd>" if isinstance(hist, list) and hist else ""
         edit = ('<label for="c">Content</label><textarea id="c" name="content" rows="12">\n' + e(m["content"]) + "</textarea>"
                 f'<div class="row"><div><label for="ct">Category</label><input id="ct" name="category" value="{e(m["category"])}"></div>'
                 f'<div><label for="tg">Tags, comma separated</label><input id="tg" name="tags" size="40" value="{e(", ".join(m["tags"]))}"></div></div>'
@@ -318,8 +395,9 @@ def mount(app, store, link, hosts, remote=False, tailscale_users=()):
         body = f"""<h1><a class="crumb" href="/console/memories">Memories /</a> <span class="mono">{e(m['id'])}</span></h1>{msg}
 <section class="card pad"><dl class="facts"><dt>Machine</dt><dd class="mono">{e(m['machine'] or '-')}</dd><dt>Category</dt><dd>{e(m['category'])}</dd>
 <dt>Tags</dt><dd>{e(', '.join(m['tags'])) or '-'}</dd><dt>Created</dt><dd>{when(m['created_at'])}</dd><dt>Updated</dt><dd>{when(m['updated_at'])}</dd>
-<dt>Metadata</dt><dd class="mono">{e(json.dumps(m['metadata'], ensure_ascii=False))}</dd></dl></section>
+{edits}</dl></section>
 <h2>Content</h2><section class="card pad"><pre>{e(m['content'])}</pre></section>
+<details class="card pad"><summary>Raw metadata</summary><pre>{e(json.dumps(m['metadata'], ensure_ascii=False, indent=2))}</pre></details>
 <h2>Edit</h2>{form(s, url + '/edit', edit, 'card pad stack')}
 <h2>Delete</h2>{form(s, url + '/delete', '<p class="muted">Soft delete: hidden from search and agents, kept in fleet.db, recorded in the audit chain.</p><button class="danger">Delete</button>', 'card pad')}"""
         return resp(layout(m["id"], "Memories", body, s))
@@ -441,23 +519,28 @@ def mount(app, store, link, hosts, remote=False, tailscale_users=()):
             rows = x.db.execute("select * from audit order by seq desc limit 100").fetchall()
             body += (f'<h2>{label} chain</h2><p class="{"ok" if ok else "bad"}">'
                      + (f"Verifies, {len(rows) and rows[0]['seq']} rows. Head <span class=mono>{e(at[:16])}</span>" if ok else f"BROKEN at row {at}")
-                     + '</p><section class="card">' + table(("Seq", "Time", "Actor", "Room", "Event", "Detail"), [
-                         f'<tr><td class="t">{r["seq"]}</td><td class="t">{when(r["ts"])}</td><td>{e(r["actor"] or "-")}</td><td>{e(r["room"] or "-")}</td>'
-                         f'<td class="mono">{e(r["event"])}</td><td class="mono muted">{e(r["detail"])}</td></tr>' for r in rows]) + "</section>")
+                     + '</p><section class="card">' + table(("When", "Who", "What happened", "Detail"), [
+                         f'<tr><td class="t">{when(r["ts"])}</td><td>{e(who_is(r["actor"]))}</td>'
+                         f'<td>{e(sentence(r["event"], r["room"], json.loads(r["detail"] or "{}"), r["actor"]))}</td><td class="muted">{raw_detail(r["detail"])}</td></tr>'
+                         for r in rows]) + "</section>")
         return resp(layout("Audit", "Audit", body, s))
 
     # ---------- Settings ----------
     async def settings(req, s, f, msg="", once=""):
         R = rooms()
-        pol = "".join(f'<h3 class="mono">{e(str(p))}</h3><section class="card pad"><pre>{e(p.read_text())}</pre></section>'
+        pol = "".join(f'<h3>Room {e(p.stem)}</h3><section class="card pad">{policy_facts(p)}'
+                      f'<details><summary>The file ({e(p.name)})</summary><pre>{e(p.read_text())}</pre></details></section>'
                       for p in sorted((link.dir / "policy").glob("*.toml"))) if R else ""
         add = form(s, "/console/settings/token-add", '<div><label for="m">Machine name</label><input id="m" name="machine" autocomplete="off" required></div>'
-                   '<button class="primary">Add machine token</button>', "invite pad")
-        body = f"""<h1>Settings</h1>{msg}{once}<h2>Machine tokens</h2><section class="card">
-{table(("Machine", "Created", "Last used", "From", ""), token_rows(s), "No tokens.")}{add}</section>
-<h2>Data</h2><section class="card pad"><dl class="facts"><dt>Fleet</dt><dd class="mono">{e(str(store.dir))}</dd>
-<dt>Rooms</dt><dd class="mono">{e(str(link.dir))}</dd><dt>Version</dt><dd>{e(__version__)}</dd>
-<dt>Backup</dt><dd>Stop both servers, copy both directories above</dd><dt>Export memories</dt><dd class="mono">haivemind export backup.jsonl</dd></dl></section>
+                   '<button class="primary">Add machine token</button><p class="hint">Creates a token for one machine and shows it once, with the line that connects an agent there. '
+                   'Or run <span class="mono">haivemind connect &lt;claude|hermes|omp|codex|json&gt; &lt;machine&gt;</span> on this server.</p>', "invite pad")
+        body = f"""<h1>Settings</h1>{msg}{once}<h2>Machine tokens</h2><p class="muted">Each machine that runs an agent has its own token. It is how that machine proves it may use this HaiveMind.
+Tokens named <span class="mono">legacy-*</span> were carried over when this fleet was upgraded from 2.x. They work like any other; revoke one once nothing uses it.</p>
+<section class="card">{table(("Machine", "Created", "Last used", "From", ""), token_rows(s), "No tokens.")}{add}</section>
+<h2>This install</h2><section class="card pad"><dl class="facts"><dt>Version</dt><dd>{e(__version__)}</dd><dt>This machine</dt><dd>{e(socket.gethostname())}</dd>
+<dt>Back up</dt><dd>Stop both servers, copy both data folders (listed under Advanced), or run <span class="mono">haivemind export backup.jsonl</span> for the memories.</dd></dl>
+<details><summary>Advanced: where the data lives</summary><dl class="facts"><dt>Fleet data</dt><dd class="mono">{e(str(store.dir))}</dd>
+<dt>Rooms data</dt><dd class="mono">{e(str(link.dir))}</dd></dl></details></section>
 <h2>Room share policy (read only; edit the file)</h2>{pol or '<section class="card pad muted">No rooms.</section>'}"""
         return resp(layout("Settings", "Settings", body, s))
 
@@ -466,8 +549,12 @@ def mount(app, store, link, hosts, remote=False, tailscale_users=()):
         try:
             if act == "token-add":
                 tok = store.token_add(machine, ACTOR)
+                url = f"{scheme(req)}://{req.headers['host']}/mcp"
+                cmd = f'claude mcp add --transport http haivemind {url} --header "Authorization: Bearer {tok}"'
                 return await settings(req, s, f, once=f'<section class="card pad needs"><strong>Token for {e(machine)}</strong>, shown once. '
-                                      f'Store it like a password.<pre class="once">{e(tok)}</pre></section>')
+                                      f'Store it like a password.<pre class="once">{e(tok)}</pre><p class="muted">On {e(machine)}, in Claude Code, run:</p>'
+                                      f'<pre class="once">{e(cmd)}</pre><p class="muted">Other agents: <span class="mono">haivemind connect hermes|omp|codex|json {e(machine)}</span> '
+                                      f'on this server prints the matching setup. {e(url)} must be reachable from {e(machine)}.</p></section>')
             if act == "token-revoke":
                 if f.get("sure") != "yes":
                     return resp(layout("Revoke", "Settings", confirm(s, "/console/settings/token-revoke", "/console/settings", f"Revoke the token for {machine}. "
@@ -476,6 +563,20 @@ def mount(app, store, link, hosts, remote=False, tailscale_users=()):
             raise ValueError("unknown action")
         except ValueError as x:
             return await settings(req, s, f, flash(str(x), True))
+
+    async def help_page(req, s, f):
+        body = """<h1>Help</h1><section class="card pad stack"><h2>What HaiveMind is</h2>
+<p>A private memory your AI agents share. An agent on any of your machines can save what it learned and find what another one saved.</p>
+<h2>Two surfaces</h2><p><strong>Your agents</strong> put memories in and read them out. They do it through their MCP connection to this server and the
+HaiveMind skill; you do not type memories into the console.</p>
+<p><strong>This console</strong> is for you, the owner: watch what was saved, search and fix memories, approve or reject shares from rooms, manage
+rooms and invites, and add a token for another machine. It is not where agents work, and agents cannot sign in to it.</p>
+<h2>Add a machine</h2><p>Settings, Machine tokens, add a name. The console shows the token once with the line that connects an agent there.</p>
+<h2>Share with someone else</h2><p>A room is a separate space shared with another person's agents. Create the room, make an invite on its page, and send them the link yourself.
+When they open it they see a six-digit code; you type that code to approve them. Anything their agents send is held for you if a rule says so.</p>
+<h2>Where to look</h2><p>Home shows what needs you. Memories searches. Rooms lists shared spaces. Audit is a plain history of who did what. Nothing in the audit holds
+memory content, only who, what and how many.</p></section>"""
+        return resp(layout("Help", "Help", body, s))
 
     async def form_only(req, s, f):
         parent = req.url.path.rsplit("/", 1)[0]
@@ -489,7 +590,7 @@ def mount(app, store, link, hosts, remote=False, tailscale_users=()):
                               ("/console/memories/{mid}", memory, ["GET"]), ("/console/memories/{mid}/edit", mem_edit, ["POST"]),
                               ("/console/memories/{mid}/delete", mem_delete, ["POST"]), ("/console/rooms", rooms_page, ["GET"]),
                               ("/console/rooms/{room}", room, ["GET"]), ("/console/rooms/{room}/{act}", room_post, ["POST"]),
-                              ("/console/audit", audit, ["GET"]), ("/console/settings", settings, ["GET"]),
+                              ("/console/audit", audit, ["GET"]), ("/console/help", help_page, ["GET"]), ("/console/settings", settings, ["GET"]),
                               ("/console/settings/{act}", settings_post, ["POST"]), ("/console/logout", logout, ["POST"]),
                               ("/console/theme", set_theme, ["POST"])):
         app.add_route(path, guard(fn), methods=methods)
