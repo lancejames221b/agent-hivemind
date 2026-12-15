@@ -9,6 +9,8 @@ WorkingDirectory=/home/generic/dev/agent-hivemind/v3
 Environment=HAIVEMIND_ROOMS_DIR=/home/generic/.local/share/haivemind-rooms
 Environment=HAIVEMIND_ROOMS_URL=https://generic.fin-snares.ts.net:10443
 Environment=HAIVEMIND_ROOMS_HOSTS=127.0.0.1:*,localhost:*,generic.fin-snares.ts.net,generic.fin-snares.ts.net:*
+# The rooms process's own home: cli.config() stats <home>/config.toml, and the fleet dir below is masked.
+Environment=HAIVEMIND_HOME=/home/generic/.local/share/haivemind-rooms
 ExecStart=/home/generic/dev/agent-hivemind/v3/.venv/bin/python -m haivemind.cli serve --host 127.0.0.1 --port 8910
 Restart=on-failure
 UMask=0077
@@ -20,6 +22,8 @@ InaccessiblePaths=/media/generic/8f6026e4-4fcd-4f37-8815-807fdcb8a4043/DEV/haive
 InaccessiblePaths=-/home/generic/.haivemind
 InaccessiblePaths=-/home/generic/.config/haivemind
 InaccessiblePaths=-/media/generic/storage1/backups/haivemind
+InaccessiblePaths=-/home/generic/.local/share/haivemind
+InaccessiblePaths=-/home/generic/.local/share/haivemind-cutover
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
