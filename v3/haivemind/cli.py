@@ -117,7 +117,8 @@ def doctor(c):
         host = hostport(listen)[0]
         say("ok" if host in ("127.0.0.1", "::1", "localhost") else "WARN",
             f"{name} listens on {listen}" + ("" if host in ("127.0.0.1", "::1", "localhost") else ": not loopback, plain HTTP; put TLS in front"))
-    for name, d in (("fleet data", home()), ("rooms data", Path(c["rooms"]["data_dir"]).expanduser())):
+    for name, d in (("fleet data", home()), ("rooms data", Path(c["rooms"]["data_dir"]).expanduser()),
+                    ("vault", Path(c.get("vault_dir") or home() / "vault").expanduser())):
         if d.exists():
             mode = d.stat().st_mode & 0o777
             say("ok" if not mode & 0o077 else "FAIL", f"{name} {d} mode {mode:o}" + ("" if not mode & 0o077 else ": run chmod 700"))
@@ -131,6 +132,8 @@ def doctor(c):
         ok, at = s.audit_verify()
         say("ok" if ok else "FAIL", "fleet audit chain " + ("verifies" if ok else f"BROKEN at row {at}"))
         for t in s.tokens():
+            if t["machine"].startswith("legacy-"):
+                say("WARN", f"token {t['machine']} was imported from 2.x (unknown strength, full access): replace it with haivemind token add, then revoke it")
             if (t["last_used"] or t["created"]) < datetime.datetime.now().timestamp() - 30 * 86400:
                 say("WARN", f"token for {t['machine']} unused for 30+ days: haivemind token revoke {t['machine']}")
     return 1 if bad else 0
@@ -261,6 +264,7 @@ def main(argv=None, prog="haivemind"):
             print(f"migrated {sum(c['source'] for c in counts.values())} records in {secs:.0f}s")
             if a.tokens_from:
                 print("tokens imported for:", ", ".join(migrate.import_tokens(S, a.tokens_from, a.skip_token)))
+                print("note: 2.x scopes are not carried over. Every imported token has full access. Replace each one, then revoke it.")
             if migrate.verify(S, a.from_chroma):
                 return 1
             if a.demote_prefix:

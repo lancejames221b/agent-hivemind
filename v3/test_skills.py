@@ -89,6 +89,17 @@ class Skills(unittest.TestCase):
             cli.main(["room", "archive", "proj"])
             self.assertFalse(tok.exists())
 
+    def test_07_doctor_flags_an_open_vault(self):
+        home, env = fake_home()
+        with env, contextlib.redirect_stdout(io.StringIO()):
+            cli.main(["init", "--machine", "first"])
+            v = Path(home, "hvm/vault")
+            v.mkdir(exist_ok=True)
+            os.chmod(v, 0o755)
+            self.assertEqual(cli.doctor(cli.config()), 1)
+            os.chmod(v, 0o700)
+            self.assertEqual(cli.doctor(cli.config()), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
