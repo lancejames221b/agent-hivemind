@@ -26,6 +26,7 @@ SCHEMA = """
 create table if not exists console_login(code_hash text primary key, expires real not null, used real);
 create table if not exists console_totp(id integer primary key check(id=1), secret text not null, last_step integer not null default 0,
                                         fails integer not null default 0, locked real not null default 0);
+create table if not exists console_recovery(code_hash text primary key, used real);
 create table if not exists console_session(sid_hash text primary key, csrf text not null, expires real not null);
 """
 HDRS = {"Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'",
@@ -100,20 +101,51 @@ def totp_at(secret: str, step: int) -> str:
     return f"{(int.from_bytes(mac[o:o + 4], 'big') & 0x7fffffff) % 1000000:06d}"
 
 
+def totp_new() -> str:
+    return base64.b32encode(secrets.token_bytes(20)).decode()  # 20 bytes -> 32 characters, no padding
+
+
+def totp_uri(secret, name="owner"):
+    return f"otpauth://totp/HaiveMind:{urllib.parse.quote(name)}?secret={secret}&issuer=HaiveMind"
+
+
+def totp_valid_secret(secret: str) -> bool:
+    return bool(re.fullmatch(r"[A-Z2-7]{32}", secret))
+
+
+def totp_enable(store, secret, used_step=0):
+    store.db.executescript(SCHEMA)
+    store.db.execute("insert or replace into console_totp values(1,?,?,0,0)", (secret, used_step))
+    store.audit("console_totp_set", None, "person")
+
+
+def recovery_codes(store, n=8):
+    """New single-use recovery codes replace the old ones. Stored hashed; the plain codes are returned once."""
+    store.db.executescript(SCHEMA)
+    out = []
+    store.db.execute("delete from console_recovery")
+    for _ in range(n):
+        raw = base64.b32encode(secrets.token_bytes(8)).decode().lower()[:12]
+        code = "-".join(raw[i:i + 4] for i in range(0, 12, 4))
+        store.db.execute("insert into console_recovery values(?,null)", (h(code.replace("-", "")),))
+        out.append(code)
+    store.audit("console_recovery_new", None, "person")
+    return out
+
+
 def totp_setup(store, name="owner"):
     """`haivemind console --totp` (a person at a terminal) calls this: a new secret replaces any old one.
     Returns (secret, otpauth uri). The secret is shown once, here; the console never displays it."""
     store.db.executescript(SCHEMA)
-    secret = base64.b32encode(secrets.token_bytes(20)).decode().rstrip("=") + ""
-    secret += "=" * (-len(secret) % 8)
-    store.db.execute("insert or replace into console_totp values(1,?,0,0,0)", (secret,))
-    store.audit("console_totp_set", None, "person")
-    return secret.rstrip("="), f"otpauth://totp/HaiveMind:{urllib.parse.quote(name)}?secret={secret.rstrip('=')}&issuer=HaiveMind"
+    secret = totp_new()
+    totp_enable(store, secret)
+    return secret, totp_uri(secret, name)
 
 
 def totp_off(store):
     store.db.executescript(SCHEMA)
     n = store.db.execute("delete from console_totp").rowcount
+    store.db.execute("delete from console_recovery")
     if n:
         store.audit("console_totp_off", None, "person")
     return bool(n)
@@ -131,6 +163,12 @@ def totp_check(store, code: str) -> str:
     step = int(now // TOTP_STEP)
     code = code.strip().replace(" ", "")
     hit = None
+    if not code.isdigit():  # a recovery code: single use, same lockout as a wrong code
+        plain = code.lower().replace("-", "")
+        if len(plain) == 12 and store.db.execute("update console_recovery set used=? where code_hash=? and used is null",
+                                                  (now, h(plain))).rowcount == 1:
+            store.db.execute("update console_totp set fails=0")
+            return "ok"
     for st in (step - 1, step, step + 1):
         if st > row["last_step"] and code.isdigit() and hmac.compare_digest(totp_at(row["secret"], st), code):
             hit = st
@@ -178,6 +216,7 @@ def sentence(ev, room, d, actor=None):
             "console_login_fail": "A console login link or sign-in code that was not valid was tried.",
             "console_totp_set": "Authenticator-app sign-in was set up for the console.",
             "console_totp_off": "Authenticator-app sign-in was turned off for the console.",
+            "console_recovery_new": "New sign-in recovery codes were made.",
             "token_add": f"A machine token was added for {n('machine')}" + (" (carried over from 2.x)." if n("imported") else "."),
             "token_revoke": f"The token for {n('machine')} was revoked.",
             "write": f"A memory was saved{w}.", "update": f"A memory was changed{w}.",
@@ -279,7 +318,7 @@ def confirm(s, action, back, text, button, **fields):
                    f'<a class="btn" href="{e(back)}">Cancel</a>') + "</section>")
 
 
-def mount(app, store, link, hosts, remote=False, tailscale_users=(), owner="Owner"):
+def mount(app, store, link, hosts, remote=False, tailscale_users=(), owner="Owner", tailscale_auto=False):
     """Add /console routes to the fleet app. remote=False: loopback clients only, no proxied requests, except
     requests Tailscale Serve proxies from one of tailscale_users (its Tailscale-User-Login header; never Funnel)."""
     store.db.executescript(SCHEMA)
@@ -311,6 +350,10 @@ def mount(app, store, link, hosts, remote=False, tailscale_users=(), owner="Owne
             sid = req.cookies.get(COOKIE, "")
             row = store.db.execute("select csrf from console_session where sid_hash=? and expires>?",
                                    (h(sid), time.time())).fetchone() if sid else None
+            if not row and tailscale_auto and req.state.tailnet and req.method == "GET":
+                # opt-in: Tailscale Serve already proved who this is, and the login is on the owner list
+                store.audit("console_login", None, ACTOR, method="tailscale", tailscale_user=req.headers["tailscale-user-login"])
+                return open_session(req)
             if not row:
                 return resp(layout("Signed out", "", signin_body(), theme=theme_of(req)), 401)
             s, f = {"csrf": row["csrf"], "sid": sid, "owner": owner, "theme": theme_of(req), "path": req.url.path + (f"?{req.url.query}" if req.url.query else "")}, {}
@@ -330,14 +373,14 @@ def mount(app, store, link, hosts, remote=False, tailscale_users=(), owner="Owne
     def signin_body(note=""):
         if store.db.execute("select 1 from console_totp").fetchone():
             return ("<h1>Sign in</h1>" + (f"<p class=err>{e(note)}</p>" if note else "") +
-                    "<form method=post action=/console/login><p><label>6-digit code from your authenticator app<br>"
-                    "<input name=code inputmode=numeric autocomplete=one-time-code pattern='[0-9 ]*' maxlength=8 autofocus required></label></p>"
+                    "<form method=post action=/console/login><p><label>6-digit code from your authenticator app, or a recovery code<br>"
+                    "<input name=code autocomplete=one-time-code maxlength=20 autofocus required></label></p>"
                     "<p><button>Sign in</button></p></form>"
-                    "<p class=muted>No phone handy? Run <span class=mono>haivemind console</span> in a terminal on this machine for a one-time link.</p>")
+                    "<p class=muted>No phone? Use one of the recovery codes you saved, or run <span class=mono>haivemind console</span> "
+                    "in a terminal on this machine for a one-time link.</p>")
         return ("<h1>Signed out</h1>" + (f"<p class=err>{e(note)}</p>" if note else "") +
                 "<p>Run <span class=mono>haivemind console</span> in a terminal on this machine for a one-time login link.</p>"
-                "<p class=muted>To sign in from a browser without a terminal, run <span class=mono>haivemind console --totp</span> once "
-                "and add the secret to an authenticator app.</p>")
+                "<p class=muted>Once you are in, Settings, Sign-in sets up an authenticator app so the next sign-in needs no terminal.</p>")
 
     def open_session(req):
         now = time.time()
@@ -624,6 +667,19 @@ def mount(app, store, link, hosts, remote=False, tailscale_users=(), owner="Owne
         return resp(layout("Audit", "Audit", body, s))
 
     # ---------- Settings ----------
+    def signin_card(s):
+        on = store.db.execute("select 1 from console_totp").fetchone()
+        left = store.db.execute("select count(*) from console_recovery where used is null").fetchone()[0]
+        if not on:
+            return ('<section class="card pad stack"><p>Sign-in today is the one-time link from <span class="mono">haivemind console</span>. '
+                    'Set up an authenticator app and you can sign in from the browser with a 6-digit code instead, no terminal.</p>'
+                    + form(s, "/console/settings/totp-start", '<button class="primary">Set up an authenticator app</button>') + "</section>")
+        return (f'<section class="card pad stack"><p>Authenticator sign-in is on. Recovery codes left: <strong>{left}</strong>. Five wrong codes in a row close '
+                f'the form for {TOTP_LOCK_MINUTES} minutes.</p><div class="row">'
+                + form(s, "/console/settings/totp-start", '<button>Replace the authenticator</button>', "inline")
+                + form(s, "/console/settings/recovery-new", '<button>Make new recovery codes</button>', "inline")
+                + form(s, "/console/settings/totp-off", '<button class="danger">Turn off</button>', "inline") + "</div></section>")
+
     async def settings(req, s, f, msg="", once=""):
         R = rooms()
         pol = "".join(f'<h3>Room {e(p.stem)}</h3><section class="card pad">{policy_facts(p)}'
@@ -635,6 +691,7 @@ def mount(app, store, link, hosts, remote=False, tailscale_users=(), owner="Owne
         body = f"""<h1>Settings</h1>{msg}{once}<h2>Machine tokens</h2><p class="muted">Each machine that runs an agent has its own token. It is how that machine proves it may use this HaiveMind.
 Tokens named <span class="mono">legacy-*</span> were carried over when this fleet was upgraded from 2.x. They work like any other; revoke one once nothing uses it.</p>
 <section class="card">{table(("Machine", "Created", "Last used", "From", ""), token_rows(s), "No tokens.")}{add}</section>
+<h2>Sign-in</h2>{signin_card(s)}
 <h2>This install</h2><section class="card pad"><dl class="facts"><dt>Version</dt><dd>{e(__version__)}</dd><dt>This machine</dt><dd>{e(socket.gethostname())}</dd>
 <dt>Back up</dt><dd>Stop both servers, copy both data folders (listed under Advanced), or run <span class="mono">haivemind export backup.jsonl</span> for the memories.</dd></dl>
 <details><summary>Advanced: where the data lives</summary><dl class="facts"><dt>Fleet data</dt><dd class="mono">{e(str(store.dir))}</dd>
@@ -653,6 +710,38 @@ Tokens named <span class="mono">legacy-*</span> were carried over when this flee
                                       f'Store it like a password.<pre class="once">{e(tok)}</pre><p class="muted">On {e(machine)}, in Claude Code, run:</p>'
                                       f'<pre class="once">{e(cmd)}</pre><p class="muted">Other agents: <span class="mono">haivemind connect hermes|omp|codex|json {e(machine)}</span> '
                                       f'on this server prints the matching setup. {e(url)} must be reachable from {e(machine)}.</p></section>')
+            if act == "totp-start":
+                secret = totp_new()
+                return resp(layout("Authenticator", "Settings",
+                    f'<h1>Set up an authenticator app</h1><section class="card pad stack"><p>In your authenticator app add an account with this key '
+                    f'(time based, 6 digits). Then type the code it shows, to prove it works.</p><pre class="once">{e(secret)}</pre>'
+                    f'<p class="muted mono">{e(totp_uri(secret, owner))}</p>'
+                    + form(s, "/console/settings/totp-confirm", hidden(secret=secret) +
+                           '<div><label for="c">Code from the app</label><input id="c" name="code" inputmode="numeric" autocomplete="off" required></div>'
+                           '<button class="primary">Turn on</button>') + "</section>", s))
+            if act == "totp-confirm":
+                secret, code = f.get("secret", ""), f.get("code", "").strip().replace(" ", "")
+                step = int(time.time() // TOTP_STEP)
+                ok = [t for t in (step - 1, step, step + 1) if totp_valid_secret(secret) and code.isdigit()
+                      and hmac.compare_digest(totp_at(secret, t), code)]
+                if not ok:
+                    raise ValueError("That code did not match, so nothing changed. Start again and check the app's clock.")
+                totp_enable(store, secret, max(ok))
+                codes = recovery_codes(store)
+                return await settings(req, s, f, once='<section class="card pad needs"><strong>Authenticator sign-in is on.</strong> '
+                    'Save these recovery codes somewhere safe, shown once. Each works one time if you lose the app.'
+                    f'<pre class="once">{e(chr(10).join(codes))}</pre></section>')
+            if act == "recovery-new":
+                if not store.db.execute("select 1 from console_totp").fetchone():
+                    raise ValueError("Set up an authenticator first.")
+                codes = recovery_codes(store)
+                return await settings(req, s, f, once='<section class="card pad needs"><strong>New recovery codes.</strong> The old ones no longer work. '
+                    f'Shown once.<pre class="once">{e(chr(10).join(codes))}</pre></section>')
+            if act == "totp-off":
+                if f.get("sure") != "yes":
+                    return resp(layout("Turn off", "Settings", confirm(s, "/console/settings/totp-off", "/console/settings",
+                                       "Turn off authenticator sign-in. You will need the terminal link to sign in again.", "Turn off"), s))
+                return await settings(req, s, f, flash("Authenticator sign-in is off." if totp_off(store) else "It was not on."))
             if act == "token-revoke":
                 if f.get("sure") != "yes":
                     return resp(layout("Revoke", "Settings", confirm(s, "/console/settings/token-revoke", "/console/settings", f"Revoke the token for {machine}. "

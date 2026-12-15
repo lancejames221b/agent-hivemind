@@ -294,6 +294,73 @@ class AuthenticatorSignIn(unittest.TestCase):
         self.assertEqual(self.post(client(), "abcdef").status_code, 403)
         self.assertEqual(self.post(client(), "").status_code, 403)
 
+    def signed_in(self):
+        c = client()
+        r = c.get(f"/console/login/{console.login_code(self.S)}")
+        c.cookies.set(console.COOKIE, r.cookies[console.COOKIE])
+        return c
+
+    def test_enroll_from_the_browser_with_recovery_codes(self):
+        c = self.signed_in()
+        page = c.get("/console/settings").text
+        self.assertIn("Set up an authenticator app", page)
+        start = c.post("/console/settings/totp-start", data={"csrf": csrf(page)})
+        secret = re.search(r'<pre class="once">([A-Z2-7]{32})</pre>', start.text).group(1)
+        self.assertFalse(self.S.db.execute("select 1 from console_totp").fetchone())  # nothing stored until a code proves it
+        form_csrf = csrf(start.text)
+        bad = c.post("/console/settings/totp-confirm", data={"csrf": form_csrf, "secret": secret, "code": "000000"})
+        self.assertIn("did not match", bad.text)
+        self.assertFalse(self.S.db.execute("select 1 from console_totp").fetchone())
+        forged = c.post("/console/settings/totp-confirm", data={"csrf": form_csrf, "secret": "A" * 31, "code": "123456"})
+        self.assertIn("did not match", forged.text)
+        ok = c.post("/console/settings/totp-confirm", data={"csrf": form_csrf, "secret": secret, "code": self.now_code(secret)})
+        self.assertIn("recovery codes", ok.text)
+        codes = re.findall(r"\b[a-z2-7]{4}-[a-z2-7]{4}-[a-z2-7]{4}\b", ok.text)
+        self.assertEqual(len(codes), 8)
+        self.assertEqual(self.post(client(), self.now_code(secret)).status_code, 403)  # the code that enrolled is spent
+        self.assertEqual(self.post(client(), self.now_code(secret, 1)).status_code, 303)  # the next one signs in
+        self.assertEqual(self.post(client(), codes[0]).status_code, 303)  # a recovery code signs in, no app
+        self.assertEqual(self.post(client(), codes[0]).status_code, 403)  # once
+        self.assertNotIn(codes[1], c.get("/console/settings").text)  # shown once; only a count remains
+        self.assertIn("<strong>7</strong>", c.get("/console/settings").text)
+        new = c.post("/console/settings/recovery-new", data={"csrf": csrf(c.get("/console/settings").text)})
+        self.assertEqual(self.post(client(), codes[2]).status_code, 403)  # old set is dead
+        self.assertEqual(len(re.findall(r"\b[a-z2-7]{4}-[a-z2-7]{4}-[a-z2-7]{4}\b", new.text)), 8)
+
+    def test_turn_off_asks_first_and_signed_out_cannot_enroll(self):
+        console.totp_setup(self.S)
+        c = self.signed_in()
+        t = csrf(c.get("/console/settings").text)
+        ask = c.post("/console/settings/totp-off", data={"csrf": t})
+        self.assertIn("Turn off", ask.text)
+        self.assertTrue(self.S.db.execute("select 1 from console_totp").fetchone())
+        self.assertEqual(client().post("/console/settings/totp-start", data={"csrf": t}).status_code, 401)
+        c.post("/console/settings/totp-off", data={"csrf": t, "sure": "yes"})
+        self.assertFalse(self.S.db.execute("select 1 from console_totp").fetchone())
+
+    def test_recovery_codes_share_the_lockout(self):
+        secret, _ = console.totp_setup(self.S)
+        good = console.recovery_codes(self.S)[0]
+        for _ in range(console.TOTP_LOCK_AFTER):
+            self.post(client(), "aaaa-bbbb-cccc")
+        self.assertEqual(self.post(client(), good).status_code, 429)
+
+    def test_tailscale_auto_sign_in_is_opt_in_and_owner_only(self):
+        me = {"host": "127.0.0.1:8900", "tailscale-user-login": "owner@example.com"}
+        mk = lambda auto: fleet.app(self.S, fleet.RoomLink(TMP + "/rooms-totp", "http://127.0.0.1:9"), ["127.0.0.1:*"],
+                                    console_tailscale_users=("owner@example.com",), tailscale_auto=auto)
+        global APP
+        APP = mk(False)
+        self.assertEqual(client().get("/console", headers=me).status_code, 401)  # off by default
+        APP = mk(True)
+        r = client().get("/console", headers=me)
+        self.assertEqual(r.status_code, 303); self.assertIn(console.COOKIE, r.cookies)
+        other = dict(me, **{"tailscale-user-login": "someone@example.com"})
+        self.assertEqual(client().get("/console", headers=other).status_code, 403)
+        self.assertEqual(client().get("/console", headers=dict(me, **{"tailscale-funnel-request": "?1"})).status_code, 403)
+        self.assertEqual(client("100.64.0.9").get("/console", headers=me).status_code, 403)  # not from Serve on loopback
+        self.assertEqual(client().post("/console/logout", headers=me).status_code, 401)
+
     def test_secret_never_shown_by_the_console(self):
         secret, _ = console.totp_setup(self.S)
         if True:

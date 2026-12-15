@@ -16,6 +16,7 @@ vectors = true               # hybrid search when installed with the [vectors] e
 # vault_dir = "~/.haivemind/vault"
 # owner = "Your name"        # shown in the console header
 # console_remote = false     # owner console at /console answers loopback only; true also allows other clients
+# console_tailscale_auto = false  # true: those Tailscale logins are signed in with no code (their tailnet identity is the proof)
 # console_tailscale_users = ["you@example.com"]  # also allow these logins through Tailscale Serve (never Funnel)
 
 [rooms]                      # a second process: haivemind serve --rooms. It never opens the fleet store.
@@ -213,7 +214,8 @@ def main(argv=None, prog="haivemind"):
         host, port = hostport(cfg["listen"])
         hosts = ["127.0.0.1:*", "localhost:*", *cfg["allowed_hosts"]]
         return serve(store(cfg), RoomLink(rooms_dir, f"http://{cfg['rooms']['listen']}"), a.host or host, a.port or port, hosts,
-                     cfg.get("console_remote", False), tuple(cfg.get("console_tailscale_users", [])), cfg.get("owner", "Owner"))
+                     cfg.get("console_remote", False), tuple(cfg.get("console_tailscale_users", [])), cfg.get("owner", "Owner"),
+                     cfg.get("console_tailscale_auto", False))
     if a.cmd == "doctor":
         return doctor(cfg)
 
