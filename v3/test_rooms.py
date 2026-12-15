@@ -1,4 +1,4 @@
-"""One runnable check for the rooms service: python -m unittest -v test_rooms (from v3/)."""
+"""One runnable check for the rooms service: python -m unittest -v test_rooms."""
 import json, os, re, tempfile, threading, time, unittest
 from unittest import mock
 

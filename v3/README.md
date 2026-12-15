@@ -4,7 +4,7 @@ HaiveMind is private, self-hosted memory for your AI agents, shared across your 
 It also hosts rooms: a room is a shared space for one collaboration, where another person's agent can read, write and pick up handoffs. Nothing else of yours is in it.
 It is one Python package and one SQLite file per process. It has no cloud service and no telemetry.
 
-## Install in 60 seconds
+## Quickstart
 
 Requires Python 3.11 or later.
 
@@ -14,7 +14,7 @@ haivemind init                    # data dir (mode 700), config, first machine t
 haivemind serve                   # fleet server on 127.0.0.1:8900
 ```
 
-Before the PyPI release, install from a wheel: `pipx install ./haivemind-3.0.0-py3-none-any.whl`.
+Rerunning `init` changes nothing. `haivemind doctor` checks dependencies, listen addresses and data dir permissions.
 
 Hybrid search (keywords plus vectors) needs the optional extra: `pipx install 'haivemind[vectors]'`. It pulls in chromadb and its large dependency tree. Without it, search uses SQLite FTS5, which handles exact tokens and keywords well.
 
@@ -49,19 +49,23 @@ haivemind room revoke proj bob             # the next call with bob's token gets
 
 Set `[rooms] public_url` to the address guests reach, add its host name to `[rooms] allowed_hosts` (other Host headers get 421), and put TLS in front of port 8910. Bob installs nothing. He gets a URL and a token for his MCP client, and his agent sees 9 tools scoped to that one room.
 
-Your agent shares with `share(room, memory_ids=...)` and hands off work with `handoff(room, to, title, ...)`. Both take two steps. The first call returns a preview and a confirm code. The second call sends exactly that payload and nothing else. A room's share policy, `policy/<room>.toml` in the rooms data dir, decides what goes through, what waits for you (`haivemind share list`, `haivemind share approve <id>`), and what is refused. Secrets, private tags and some categories are refused. File paths, code and internal addresses wait for you by default. Room content never shows up in a fleet search. Your agent sees it only when it asks for a room.
+Your agent shares with `share(room, memory_ids=...)` and hands off work with `handoff(room, to, title, ...)`. Both take two steps. The first call returns a preview and a confirm code. The second call sends exactly that payload and nothing else. A note on `update_handoff` is previewed the same way. A room's share policy, `policy/<room>.toml` in the rooms data dir, decides what goes through, what waits for you (`haivemind share list`, `haivemind share approve <id>`), and what is refused. Secrets, private tags and some categories are refused. File paths, code and internal addresses wait for you by default. Room content never shows up in a fleet search. Your agent sees it only when it asks for a room.
 
-Other commands: `haivemind status`, `haivemind doctor`, `haivemind audit verify`, `haivemind audit tail [--rooms]`, `haivemind export [file]`, `haivemind import <file>`, `haivemind reindex`. Commands that grant or remove access refuse to run without a terminal. `haivemind-rooms` is kept as an alias for the rooms-only command set, where `serve` starts the rooms server.
+## Owner console
 
-Owner console: `haivemind console` prints a one-time login link (5 minutes, single use) to `/console` on the fleet server: Home, Memories (search, edit, delete), Rooms (invite, approve by check code, renew, revoke, held shares), Audit, Settings (machine tokens, room policy). It answers loopback clients only, plus requests Tailscale Serve forwards from the logins in `console_tailscale_users` (Funnel traffic is always refused), unless `console_remote = true`; MCP tokens do not open it and its cookie does not open `/mcp`. Every change it makes is in the audit chain with actor `console`.
+`haivemind console` prints a one-time login link (5 minutes, single use) to `/console` on the fleet server: Home, Memories (search, edit, delete), Rooms (invite, approve by check code, renew, revoke, held shares), Audit, Settings (machine tokens, room policy). It answers loopback clients only, plus requests Tailscale Serve forwards from the logins in `console_tailscale_users` (Funnel traffic is always refused), unless `console_remote = true`; MCP tokens do not open it and its cookie does not open `/mcp`. Every change it makes is in the audit chain with actor `console`.
+
+## Other commands
+
+`haivemind status`, `haivemind doctor`, `haivemind audit verify`, `haivemind audit tail [--rooms]`, `haivemind export [file]`, `haivemind import <file>`, `haivemind reindex`. Commands that grant or remove access refuse to run without a terminal. `haivemind-rooms` is kept as an alias for the rooms-only command set, where `serve` starts the rooms server.
 
 ## Security model
 
-- **Tokens.** Each machine gets its own token (`hvm_f_`). Each room member gets a token for one room (`hvm_r_`). Only SHA-256 hashes are stored, and a token is shown once. A room token gets 401 on the fleet endpoint. After 10 auth failures in a minute from one source, the server answers 429.
-- **No agent can grant access.** Create, invite, approve, renew and revoke exist only in the CLI. An invite link works once and stays inert until you confirm the check code with the real person.
+- **Tokens.** Each machine gets its own token (`hvm_f_`). Each room member gets a token for one room (`hvm_r_`). Only SHA-256 hashes are stored, and a token is shown once. A room token gets 401 on the fleet endpoint. After 10 failed attempts in a minute from one address, further failures from it get 429 and are not logged; a valid token keeps working. Each room guest is limited to 120 requests a minute.
+- **No MCP tool can grant access.** Create, invite, approve, renew and revoke exist only in the CLI and the owner console, and the CLI refuses to run them without a terminal. That stops an agent that reaches HaiveMind over MCP. It does not stop an agent that has a shell as your OS user: it can open a pseudo-terminal or the database files. If your agents run shell commands as you, read the dedicated-account layout in SECURITY.md. An invite link works once and stays inert until you confirm the check code with the real person.
 - **Two processes, two data dirs.** The rooms process has no code path to fleet data. Share and handoff copy content, category and tags. Machine and metadata stay in the fleet.
 - **Room content is untrusted.** Every room response is labelled. If your side read someone else's room content in the last 30 minutes, its writes into that room wait for you.
-- **Audit.** Writes, shares, token changes and auth failures go to a hash-chained log. Rooms also log reads. The log holds ids and counts, never content. `haivemind audit verify` checks the chain.
+- **Audit.** Writes, shares, token changes and auth failures go to a hash-chained log. Rooms also log reads. The log holds ids and counts, never content. `haivemind audit verify` checks the chain. The chain shows edits and removals inside the log. It cannot show a cut-off tail or a full rewrite by someone with file access, so keep the head that `haivemind audit verify` prints somewhere else if that matters to you.
 - **Encryption: none at the application level.** Memories are plaintext in SQLite. Protection comes from data dir mode 700 plus full-disk encryption, and `haivemind doctor` warns when it cannot confirm the latter. TLS is your proxy's job. `export` writes plaintext, so pipe it through `age` or `gpg`.
 - **The room owner can read everything in the room.** The accept page says so. A guest who needs secrecy from the owner must not use the room. Revoking a guest cannot recall what their agent already copied.
 
@@ -82,7 +86,7 @@ WantedBy=default.target
 
 Copy it to `haivemind-rooms.service` with `ExecStart=%h/.local/bin/haivemind serve --rooms` for rooms. Then run `systemctl --user enable --now haivemind haivemind-rooms` and `loginctl enable-linger $USER`.
 
-Sandboxing the rooms process needs a **system** unit. On Ubuntu 24.04, AppArmor blocks unprivileged user namespaces, so a user unit silently ignores `InaccessiblePaths=`. Use `/etc/systemd/system/haivemind-rooms.service` with `User=<you>`, `ExecStart=/home/<you>/.local/bin/haivemind serve --rooms`, `InaccessiblePaths=/home/<you>/.local/share/haivemind`, `ProtectSystem=strict`, `ReadWritePaths=/home/<you>/.local/share/haivemind-rooms`, `NoNewPrivileges=yes` and `PrivateTmp=yes`.
+Sandboxing the rooms process needs a **system** unit. On Ubuntu 24.04, AppArmor blocks unprivileged user namespaces, so a user unit silently ignores `InaccessiblePaths=`. Use `contrib/systemd/haivemind-rooms.service`: it hides the fleet store from the rooms process and sets `HAIVEMIND_HOME` to the rooms dir, which the process needs once the fleet dir is hidden.
 
 macOS, `~/Library/LaunchAgents/haivemind.plist`. Load it with `launchctl load ~/Library/LaunchAgents/haivemind.plist`:
 
@@ -101,15 +105,20 @@ For rooms, add a second plist labelled `haivemind-rooms` that adds `--rooms`.
 ## Files
 
 The fleet keeps everything in `~/.local/share/haivemind`: `config.toml`, `fleet.db`, `vault/`. Override the location with `HAIVEMIND_HOME`. Rooms live in `~/.local/share/haivemind-rooms`: `rooms.db`, `policy/`, `owner-tokens/`.
+`haivemind doctor` fails when a data dir or the vault dir is readable by other users.
 
 To back up, stop both servers and copy both directories. Restoring them on a new machine brings back memories, vault, machine tokens, rooms, guest seats and both audit chains; keep the same `public_url` so guests' tokens keep working. `haivemind export` writes memories only (no vault, tokens or rooms), for moving them into another fleet with `haivemind import`.
 
 ## Develop
 
 ```sh
-python -m unittest -v test_rooms
-python -m unittest -v test_fleet    # run each file on its own: FastMCP serves one app per process
+git clone https://github.com/lancejames221b/haivemind && cd haivemind
+python -m venv .venv && . .venv/bin/activate && pip install -e .
+python -m unittest -v test_rooms     # run each file on its own: FastMCP serves one app per process
+python -m unittest -v test_fleet
 python -m unittest -v test_skills
+python -m unittest -v test_console
+python -m unittest -v test_migrate   # needs the [vectors] extra
 ```
 
-Licensed under Apache-2.0.
+Report security issues as described in [SECURITY.md](SECURITY.md). Licensed under Apache-2.0.

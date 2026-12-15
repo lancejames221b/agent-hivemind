@@ -1,4 +1,4 @@
-"""One runnable check for the owner console: python -m unittest -v test_console (from v3/)."""
+"""One runnable check for the owner console: python -m unittest -v test_console."""
 import os, re, tempfile, time, unittest
 
 TMP = tempfile.mkdtemp(prefix="hvm-console-test-")

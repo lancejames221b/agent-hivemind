@@ -1,4 +1,4 @@
-"""One runnable check for the agent skills: python -m unittest -v test_skills (from v3/)."""
+"""One runnable check for the agent skills: python -m unittest -v test_skills."""
 import contextlib, io, json, os, re, tempfile, unittest
 from pathlib import Path
 from unittest import mock

@@ -1,4 +1,4 @@
-"""One runnable check for fleet mode: python -m unittest -v test_fleet (from v3/).
+"""One runnable check for fleet mode: python -m unittest -v test_fleet.
 Both servers run for real on loopback; the fleet reaches the room over HTTP like it does in production."""
 import json, os, re, socket, tempfile, threading, time, unittest, urllib.error, urllib.request
 
@@ -48,7 +48,7 @@ class Fleet(unittest.TestCase):
         cls.S = fleet.Store(TMP + "/fleet")
         cls.tok = cls.S.token_add("laptop")
         cls.url = start(fleet.app(cls.S, fleet.RoomLink(TMP + "/rooms", cls.rooms_url),
-                                  ["127.0.0.1:*", "generic.fin-snares.ts.net", "generic.fin-snares.ts.net:*", "host.docker.internal:8900"]))
+                                  ["127.0.0.1:*", "box.example.ts.net", "box.example.ts.net:*", "host.docker.internal:8900"]))
 
     def store(self, content, **kw):
         return call(self.url, self.tok, "store_memory", content=content, **kw).split("ID: ")[1]
@@ -141,7 +141,7 @@ class Fleet(unittest.TestCase):
                 return urllib.request.urlopen(req, timeout=20).status
             except urllib.error.HTTPError as e:
                 return e.code
-        self.assertEqual([host(x) for x in ("generic.fin-snares.ts.net", "generic.fin-snares.ts.net:443",
+        self.assertEqual([host(x) for x in ("box.example.ts.net", "box.example.ts.net:443",
                                             "host.docker.internal:8900", "host.docker.internal:9999", "evil.example")],
                          [200, 200, 200, 421, 421])
         sec = self.store("[OBS-MEM] ostrichioc indicator list", category="security")

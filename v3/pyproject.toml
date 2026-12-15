@@ -8,15 +8,23 @@ version = "3.0.0"
 description = "Private, self-hosted memory for your AI agents, plus owner-hosted rooms for sharing with other people's agents."
 readme = "README.md"
 license = "Apache-2.0"
+authors = [{name = "Lance James"}]
 requires-python = ">=3.11"
-dependencies = ["mcp==1.26.0"]
+dependencies = ["mcp==1.30.0"]
+keywords = ["mcp", "memory", "agents", "self-hosted"]
+classifiers = ["Development Status :: 4 - Beta", "Programming Language :: Python :: 3.11", "Programming Language :: Python :: 3.12", "Topic :: Security"]
 
 [project.optional-dependencies]
 vectors = ["chromadb==1.5.0"]
+
+[project.urls]
+Repository = "https://github.com/lancejames221b/haivemind"
+Issues = "https://github.com/lancejames221b/haivemind/issues"
+Changelog = "https://github.com/lancejames221b/haivemind/blob/main/CHANGELOG.md"
 
 [project.scripts]
 haivemind = "haivemind.cli:main"
 haivemind-rooms = "haivemind.cli:rooms_main"
 
 [tool.hatch.build.targets.sdist]
-include = ["haivemind", "test_*.py", "README.md", "LICENSE"]
+include = ["haivemind", "test_*.py", "README.md", "LICENSE", "CHANGELOG.md", "SECURITY.md"]

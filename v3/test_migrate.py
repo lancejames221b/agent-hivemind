@@ -1,4 +1,4 @@
-"""One runnable check for haivemind migrate: python -m unittest -v test_migrate (from v3/, needs the [vectors] extra)."""
+"""One runnable check for haivemind migrate: python -m unittest -v test_migrate (needs the [vectors] extra)."""
 import json, tempfile, unittest
 from pathlib import Path
 
