@@ -150,6 +150,17 @@ class Fleet(unittest.TestCase):
         self.assertNotIn(sec, ids(tool="get_recent_memories"))
         self.assertEqual(ids(query="ostrichioc", category="security")[0], sec)
 
+    def test_10_handoff_note_is_previewed(self):
+        hid = call(self.rooms_url, self.bob, "handoff", to="alice", title="t10", current_state="s", next_work="n")["handoff_id"]
+        args = dict(handoff_id="proj:" + hid, status="done", note="shipped")
+        pre = call(self.url, self.tok, "update_handoff", **args)
+        self.assertEqual(pre["status"], "preview")
+        self.assertIn("confirm", pre)
+        self.assertEqual(self.R.db.execute("select status from handoffs where id=?", (hid,)).fetchone()[0], "open")
+        done = call(self.url, self.tok, "update_handoff", confirm=pre["confirm"], **args)
+        self.assertEqual(done["status"], "done")
+        self.assertIn("note", done)
+
 
 if __name__ == "__main__":
     unittest.main()

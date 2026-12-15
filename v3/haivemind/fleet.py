@@ -472,13 +472,18 @@ def app(store, link, allowed_hosts, console_remote=False, console_tailscale_user
         return out(two_step("handoff", room, fields | {"refs": refs}, confirm, send))
 
     @mcp.tool()
-    def update_handoff(ctx: Context, handoff_id: str, status: str, note: str | None = None, room: str | None = None) -> str:
-        """Set a room handoff to claimed, done or returned. Give room, or a handoff_id like "<room>:<id>"."""
+    def update_handoff(ctx: Context, handoff_id: str, status: str, note: str | None = None, room: str | None = None,
+                       confirm: str | None = None) -> str:
+        """Set a room handoff to claimed, done or returned. Give room, or a handoff_id like "<room>:<id>".
+        A note is room content: with a note this takes two steps like share (preview, then confirm)."""
         r, sep, hid = handoff_id.rpartition(":")
         room = room or (r if sep else None) or (link.rooms()[0] if len(link.rooms()) == 1 else None)
         if not room:
             return out({"error": "which room? pass room=<name>"})
-        return out(link.call(room, "update_handoff", handoff_id=hid, status=status, note=note))
+        if not note:
+            return out(link.call(room, "update_handoff", handoff_id=hid, status=status))
+        return out(two_step("note", room, {"handoff_id": hid, "status": status, "note": note}, confirm,
+                            lambda: link.call(room, "update_handoff", handoff_id=hid, status=status, note=note)))
 
     async def health(_):
         return JSONResponse({"status": "healthy", "service": "haivemind", "version": __version__})

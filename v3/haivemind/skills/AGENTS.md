@@ -2,7 +2,7 @@
 
 HaiveMind is your person's private memory, shared across their own machines over MCP (server `haivemind`).
 Rooms are separate shared spaces with other people. A plain "HaiveMind" means the private fleet store.
-Use a room only when the person names it ("the greengate room", "share with Mike").
+Use a room only when the person names it ("the proj room", "share with Bob").
 
 ## Search first
 - Before answering about prior work, decisions, people, systems or "what did we do": `search_memories(query, limit=10)`.
@@ -37,6 +37,7 @@ Use a room only when the person names it ("the greengate room", "share with Mike
   Call again with the same arguments plus `confirm=<code>` only after they say yes. Change anything and you
   need a new preview.
 - Claim or close handoffs addressed to you: `update_handoff(handoff_id, status="claimed"|"done"|"returned", note=...)`.
+- A note is room content: the first call returns a preview and a confirm code. Show it, then call again with `confirm=<code>`.
 
 ## When a room says no
 - `waiting_for_person` is normal: the room's share policy held the item. Tell the person the `pending_id`.
