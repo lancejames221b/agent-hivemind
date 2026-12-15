@@ -180,7 +180,9 @@ def main(argv=None, prog="haivemind"):
     sh.add_parser("list").add_argument("room", nargs="?")
     for a in ("approve", "reject"):
         sh.add_parser(a).add_argument("pending_id")
-    sub.add_parser("console", help="print a one-time login link for the owner web console")
+    cp = sub.add_parser("console", help="print a one-time login link for the owner web console")
+    cp.add_argument("--totp", action="store_true", help="set up sign-in with an authenticator app (replaces any earlier secret)")
+    cp.add_argument("--no-totp", action="store_true", help="turn authenticator-app sign-in off")
     au = sub.add_parser("audit").add_subparsers(dest="act", required=True)
     au.add_parser("verify"); t = au.add_parser("tail"); t.add_argument("-n", type=int, default=20); t.add_argument("--rooms", action="store_true")
     a = p.parse_args(argv)
@@ -276,8 +278,17 @@ def main(argv=None, prog="haivemind"):
                 print(f"demoted {migrate.demote(S, a.demote_prefix)} records starting with {a.demote_prefix!r} into security")
             return 0
         elif a.cmd == "console":
-            from .console import LOGIN_MINUTES, login_code
-            person(); print(f"Owner console, works once within {LOGIN_MINUTES} minutes:\nhttp://{cfg['listen']}/console/login/{login_code(store(cfg))}")
+            from .console import LOGIN_MINUTES, login_code, totp_off, totp_setup
+            person()
+            if a.totp:
+                secret, uri = totp_setup(store(cfg), cfg.get("owner", "owner"))
+                print("Add this to an authenticator app (type the key in, or make a QR code from the link). It is shown once.")
+                print(f"key:  {secret}\nlink: {uri}\nThen sign in at http://{cfg['listen']}/console/login with the 6-digit code.")
+                return 0
+            if a.no_totp:
+                print("authenticator sign-in turned off" if totp_off(store(cfg)) else "authenticator sign-in was not set up")
+                return 0
+            print(f"Owner console, works once within {LOGIN_MINUTES} minutes:\nhttp://{cfg['listen']}/console/login/{login_code(store(cfg))}")
         elif a.cmd == "room":
             R, url = Rooms(rooms_dir), cfg["rooms"]["public_url"].rstrip("/")
             if a.act == "create":

@@ -4,7 +4,7 @@ Rooms run in their own process; the console opens the rooms data dir directly, t
 Login is a one-time link from `haivemind console` (another process), so codes and sessions live in fleet.db, hashed.
 Every page escapes every value: memory and room content is written by agents and other people.
 """
-import datetime, hmac, html, json, os, re, secrets, socket, time, urllib.parse
+import base64, datetime, hashlib, hmac, html, json, os, re, secrets, socket, time, urllib.parse
 
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
@@ -17,10 +17,15 @@ COOKIE = "hvm_console"
 THEME = "hvm_theme"  # light | dark; absent = follow the system
 SESSION_HOURS = 12
 LOGIN_MINUTES = 5
+TOTP_STEP = 30
+TOTP_LOCK_AFTER = 5     # wrong codes in a row, from any address
+TOTP_LOCK_MINUTES = 10  # then the code form is closed this long; the terminal link still works
 PAGE = 25
 MAX_FORM = 2 << 20
 SCHEMA = """
 create table if not exists console_login(code_hash text primary key, expires real not null, used real);
+create table if not exists console_totp(id integer primary key check(id=1), secret text not null, last_step integer not null default 0,
+                                        fails integer not null default 0, locked real not null default 0);
 create table if not exists console_session(sid_hash text primary key, csrf text not null, expires real not null);
 """
 HDRS = {"Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'",
@@ -88,6 +93,57 @@ def login_code(store):
     return code
 
 
+def totp_at(secret: str, step: int) -> str:
+    """RFC 6238 (SHA-1, 6 digits, 30 s), the format every authenticator app reads."""
+    mac = hmac.new(base64.b32decode(secret), step.to_bytes(8, "big"), hashlib.sha1).digest()
+    o = mac[-1] & 15
+    return f"{(int.from_bytes(mac[o:o + 4], 'big') & 0x7fffffff) % 1000000:06d}"
+
+
+def totp_setup(store, name="owner"):
+    """`haivemind console --totp` (a person at a terminal) calls this: a new secret replaces any old one.
+    Returns (secret, otpauth uri). The secret is shown once, here; the console never displays it."""
+    store.db.executescript(SCHEMA)
+    secret = base64.b32encode(secrets.token_bytes(20)).decode().rstrip("=") + ""
+    secret += "=" * (-len(secret) % 8)
+    store.db.execute("insert or replace into console_totp values(1,?,0,0,0)", (secret,))
+    store.audit("console_totp_set", None, "person")
+    return secret.rstrip("="), f"otpauth://totp/HaiveMind:{urllib.parse.quote(name)}?secret={secret.rstrip('=')}&issuer=HaiveMind"
+
+
+def totp_off(store):
+    store.db.executescript(SCHEMA)
+    n = store.db.execute("delete from console_totp").rowcount
+    if n:
+        store.audit("console_totp_off", None, "person")
+    return bool(n)
+
+
+def totp_check(store, code: str) -> str:
+    """'ok' | 'bad' | 'locked' | 'off'. A code works once (its time step is remembered), the previous and next
+    step are accepted for clock drift, and TOTP_LOCK_AFTER wrong codes in a row close the form for TOTP_LOCK_MINUTES."""
+    row = store.db.execute("select secret, last_step, fails, locked from console_totp").fetchone()
+    if not row:
+        return "off"
+    now = time.time()
+    if row["locked"] > now:
+        return "locked"
+    step = int(now // TOTP_STEP)
+    code = code.strip().replace(" ", "")
+    hit = None
+    for st in (step - 1, step, step + 1):
+        if st > row["last_step"] and code.isdigit() and hmac.compare_digest(totp_at(row["secret"], st), code):
+            hit = st
+    if hit is not None:
+        # compare-and-set: two racing requests with the same code cannot both pass
+        if store.db.execute("update console_totp set last_step=?, fails=0 where last_step<?", (hit, hit)).rowcount == 1:
+            return "ok"
+    fails = row["fails"] + 1
+    lock = now + TOTP_LOCK_MINUTES * 60 if fails >= TOTP_LOCK_AFTER else 0
+    store.db.execute("update console_totp set fails=?, locked=?", (0 if lock else fails, lock))
+    return "bad"
+
+
 def when(ts):
     if isinstance(ts, str):
         ts = datetime.datetime.fromisoformat(ts).timestamp()
@@ -119,7 +175,9 @@ def sentence(ev, room, d, actor=None):
     return {"auth_fail": "A request with a bad or missing token was refused.",
             "console_link": "A one-time console login link was made.",
             "console_login": "Signed in to the console.",
-            "console_login_fail": "A console login link that was not valid was tried.",
+            "console_login_fail": "A console login link or sign-in code that was not valid was tried.",
+            "console_totp_set": "Authenticator-app sign-in was set up for the console.",
+            "console_totp_off": "Authenticator-app sign-in was turned off for the console.",
             "token_add": f"A machine token was added for {n('machine')}" + (" (carried over from 2.x)." if n("imported") else "."),
             "token_revoke": f"The token for {n('machine')} was revoked.",
             "write": f"A memory was saved{w}.", "update": f"A memory was changed{w}.",
@@ -254,8 +312,7 @@ def mount(app, store, link, hosts, remote=False, tailscale_users=(), owner="Owne
             row = store.db.execute("select csrf from console_session where sid_hash=? and expires>?",
                                    (h(sid), time.time())).fetchone() if sid else None
             if not row:
-                return resp(layout("Signed out", "", "<h1>Signed out</h1><p>Run <span class=mono>haivemind console</span> "
-                                                     "in a terminal on this machine for a one-time login link.</p>", theme=theme_of(req)), 401)
+                return resp(layout("Signed out", "", signin_body(), theme=theme_of(req)), 401)
             s, f = {"csrf": row["csrf"], "sid": sid, "owner": owner, "theme": theme_of(req), "path": req.url.path + (f"?{req.url.query}" if req.url.query else "")}, {}
             if req.method == "POST":
                 origin = req.headers.get("origin")
@@ -270,6 +327,53 @@ def mount(app, store, link, hosts, remote=False, tailscale_users=(), owner="Owne
         return ep
 
     # ---------- login ----------
+    def signin_body(note=""):
+        if store.db.execute("select 1 from console_totp").fetchone():
+            return ("<h1>Sign in</h1>" + (f"<p class=err>{e(note)}</p>" if note else "") +
+                    "<form method=post action=/console/login><p><label>6-digit code from your authenticator app<br>"
+                    "<input name=code inputmode=numeric autocomplete=one-time-code pattern='[0-9 ]*' maxlength=8 autofocus required></label></p>"
+                    "<p><button>Sign in</button></p></form>"
+                    "<p class=muted>No phone handy? Run <span class=mono>haivemind console</span> in a terminal on this machine for a one-time link.</p>")
+        return ("<h1>Signed out</h1>" + (f"<p class=err>{e(note)}</p>" if note else "") +
+                "<p>Run <span class=mono>haivemind console</span> in a terminal on this machine for a one-time login link.</p>"
+                "<p class=muted>To sign in from a browser without a terminal, run <span class=mono>haivemind console --totp</span> once "
+                "and add the secret to an authenticator app.</p>")
+
+    def open_session(req):
+        now = time.time()
+        sid = secrets.token_urlsafe(32)
+        store.db.execute("delete from console_session where expires<?", (now,))
+        store.db.execute("insert into console_session values(?,?,?)", (h(sid), secrets.token_urlsafe(24), now + SESSION_HOURS * 3600))
+        r = RedirectResponse("/console", 303, headers=HDRS)
+        r.set_cookie(COOKIE, sid, SESSION_HOURS * 3600, path="/console", httponly=True, samesite="strict",
+                     secure=scheme(req) == "https")
+        return r
+
+    async def signin(req):
+        """The sign-in page and its code form. Only answers when an authenticator secret was set up at a terminal."""
+        if not store.db.execute("select 1 from console_totp").fetchone():
+            return resp(layout("Signed out", "", signin_body(), theme=theme_of(req)), 401)
+        if req.method == "GET":
+            return resp(layout("Sign in", "", signin_body(), theme=theme_of(req)), 200)
+        origin = req.headers.get("origin")
+        if origin and origin != f"{scheme(req)}://{req.headers['host']}":
+            return resp(layout("Refused", "", "<h1>Cross-origin form refused</h1>", theme=theme_of(req)), 403)
+        if int(req.headers.get("content-length") or 0) > 1024:
+            return resp(layout("Refused", "", "<h1>Form too large</h1>", theme=theme_of(req)), 413)
+        code = str((await req.form()).get("code", ""))[:16]
+        verdict = totp_check(store, code)
+        if verdict == "ok":
+            store.audit("console_login", None, ACTOR, method="totp",
+                        **({"tailscale_user": req.headers["tailscale-user-login"]} if req.state.tailnet else {}))
+            return open_session(req)
+        if verdict == "locked":
+            return resp(layout("Sign in", "", signin_body(f"Closed for {TOTP_LOCK_MINUTES} minutes after repeated wrong codes. "
+                                                        "A terminal link still works."), theme=theme_of(req)), 429)
+        if failed(req.scope):
+            return resp(layout("Sign in", "", signin_body("Too many attempts. Wait a minute, then try again."), theme=theme_of(req)), 429)
+        store.audit("console_login_fail", None, ACTOR, method="totp")
+        return resp(layout("Sign in", "", signin_body("That code was not right."), theme=theme_of(req)), 403)
+
     async def login(req):
         now = time.time()
         if store.db.execute("update console_login set used=? where code_hash=? and used is null and expires>?",
@@ -279,14 +383,8 @@ def mount(app, store, link, hosts, remote=False, tailscale_users=(), owner="Owne
             store.audit("console_login_fail", None, ACTOR)
             return resp(layout("Login", "", "<h1>This login link is not valid</h1><p class=muted>It was used or it expired. "
                                             "Run <span class=mono>haivemind console</span> for a new one.</p>", theme=theme_of(req)), 403)
-        sid = secrets.token_urlsafe(32)
-        store.db.execute("delete from console_session where expires<?", (now,))
-        store.db.execute("insert into console_session values(?,?,?)", (h(sid), secrets.token_urlsafe(24), now + SESSION_HOURS * 3600))
         store.audit("console_login", None, ACTOR, **({"tailscale_user": req.headers["tailscale-user-login"]} if req.state.tailnet else {}))
-        r = RedirectResponse("/console", 303, headers=HDRS)
-        r.set_cookie(COOKIE, sid, SESSION_HOURS * 3600, path="/console", httponly=True, samesite="strict",
-                     secure=scheme(req) == "https")
-        return r
+        return open_session(req)
 
     async def logout(req, s, f):
         store.db.execute("delete from console_session where sid_hash=?", (h(s["sid"]),))
@@ -596,6 +694,7 @@ memory content, only who, what and how many.</p></section>"""
         app.add_route(path, guard(fn), methods=methods)
         if "GET" not in methods:  # someone opened a form address: a console page, not a bare 405
             app.add_route(path, guard(form_only), methods=["GET"])
+    app.add_route("/console/login", guard(signin, False), methods=["GET", "POST"])
     app.add_route("/console/login/{code}", guard(login, False), methods=["GET"])
     app.add_route("/console/style.css", guard(css, False), methods=["GET"])
     app.add_route("/console/favicon.svg", guard(favicon, False), methods=["GET"])

@@ -214,5 +214,93 @@ class Console(unittest.TestCase):
         self.assertEqual(bad.status_code, 403)
         self.assertEqual(c.get("/console", headers=ts).status_code, 403)  # session cookie alone does not get past the guard
 
+class AuthenticatorSignIn(unittest.TestCase):
+    """Sign in with a 6-digit authenticator code: off until a person sets it up, single use, locks after repeated misses."""
+    @classmethod
+    def setUpClass(cls):
+        cls.S = fleet.Store(TMP + "/fleet-totp", vectors=False)
+        cls.R = Rooms(TMP + "/rooms-totp")
+        global APP
+        APP = fleet.app(cls.S, fleet.RoomLink(TMP + "/rooms-totp", "http://127.0.0.1:9"), ["127.0.0.1:*"])
+
+    def setUp(self):
+        server.fails.clear()
+        self.S.db.execute("delete from console_totp")
+
+    def now_code(self, secret, off=0):
+        return console.totp_at(secret, int(time.time() // console.TOTP_STEP) + off)
+
+    def post(self, c, code):
+        return c.post("/console/login", data={"code": code}, headers={"origin": "http://127.0.0.1:8900", "host": "127.0.0.1:8900"})
+
+    def test_rfc6238_vector(self):
+        import base64
+        secret = base64.b32encode(b"12345678901234567890").decode()
+        self.assertEqual(console.totp_at(secret, 59 // 30), "287082")  # RFC 6238 appendix B, SHA-1, T=59
+
+    def test_off_by_default_and_no_default_code(self):
+        if True:
+            c = client()
+            self.assertEqual(c.get("/console/login").status_code, 401)
+            self.assertEqual(self.post(c, "000000").status_code, 401)
+            self.assertEqual(c.get("/console").status_code, 401)
+            self.assertIn("haivemind console", c.get("/console").text)
+
+    def test_sign_in_works_once_and_sets_a_session(self):
+        secret, uri = console.totp_setup(self.S)
+        self.assertTrue(uri.startswith("otpauth://totp/") and secret in uri)
+        if True:
+            c = client()
+            self.assertIn("6-digit", c.get("/console").text)
+            code = self.now_code(secret)
+            r = self.post(c, code)
+            self.assertEqual(r.status_code, 303)
+            self.assertIn("httponly", r.headers["set-cookie"].lower()); self.assertIn("samesite=strict", r.headers["set-cookie"].lower())
+            c.cookies.set(console.COOKIE, r.cookies[console.COOKIE])
+            self.assertEqual(c.get("/console").status_code, 200)
+            self.assertEqual(self.post(client(), code).status_code, 403)  # the same code is spent
+        self.assertTrue(self.S.db.execute("select 1 from audit where event='console_login'").fetchone())
+
+    def test_clock_drift_one_step_only(self):
+        secret, _ = console.totp_setup(self.S)
+        self.assertEqual(self.post(client(), self.now_code(secret, 2)).status_code, 403)
+        self.assertEqual(self.post(client(), self.now_code(secret, -1)).status_code, 303)
+
+    def test_wrong_codes_lock_the_form_even_for_the_right_code(self):
+        secret, _ = console.totp_setup(self.S)
+        c = client()
+        codes = [self.post(c, "123456").status_code for _ in range(console.TOTP_LOCK_AFTER)]
+        self.assertEqual(codes, [403] * console.TOTP_LOCK_AFTER)
+        locked = self.post(client(), self.now_code(secret))  # the right code is refused while locked
+        self.assertEqual(locked.status_code, 429)
+        self.assertNotIn("set-cookie", locked.headers)
+        self.S.db.execute("update console_totp set locked=?", (time.time() - 1,))  # the lock runs out
+        self.assertEqual(self.post(client(), self.now_code(secret)).status_code, 303)
+
+    def test_new_setup_replaces_the_old_secret_and_off_removes_it(self):
+        old, _ = console.totp_setup(self.S)
+        new, _ = console.totp_setup(self.S)
+        self.assertNotEqual(old, new)
+        self.assertEqual(self.post(client(), self.now_code(old)).status_code, 403)
+        self.assertTrue(console.totp_off(self.S))
+        self.assertEqual(self.post(client(), self.now_code(new)).status_code, 401)
+        self.assertFalse(console.totp_off(self.S))
+
+    def test_only_loopback_and_same_origin_and_digits(self):
+        secret, _ = console.totp_setup(self.S)
+        self.assertEqual(self.post(client("10.1.2.3"), self.now_code(secret)).status_code, 403)  # not loopback, remote off
+        r = client().post("/console/login", data={"code": self.now_code(secret)}, headers={"origin": "http://evil.example", "host": "127.0.0.1:8900"})
+        self.assertEqual(r.status_code, 403)
+        self.assertEqual(self.post(client(), "abcdef").status_code, 403)
+        self.assertEqual(self.post(client(), "").status_code, 403)
+
+    def test_secret_never_shown_by_the_console(self):
+        secret, _ = console.totp_setup(self.S)
+        if True:
+            c = client()
+            for path in ("/console", "/console/login"):
+                self.assertNotIn(secret, c.get(path).text)
+
+
 if __name__ == "__main__":
     unittest.main()
