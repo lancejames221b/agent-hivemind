@@ -36,7 +36,7 @@ You should see the client setup for that machine, with a token shown once. The p
 
 `connect` also installs a short HaiveMind skill (when to search, what to store, how sharing and handoffs work) where that agent loads skills, and prints the path: `~/.hermes/skills/haivemind/`, `~/.claude/skills/haivemind/`, `~/.omp/agent/skills/haivemind/` or `~/.codex/skills/haivemind/` (`HERMES_HOME`, `CLAUDE_CONFIG_DIR`, `PI_CODING_AGENT_DIR` and `CODEX_HOME` move them). Running it again is safe. It never replaces a file it did not write unless you pass `--force`; `--no-skill` skips it. For other clients, `connect json` points you at the same text as a plain `AGENTS.md` snippet.
 
-The skill lands on the machine where you run `connect`, which is the server. For a client on another machine, add `--no-skill` and install the skill on that machine yourself, or accept that it only helps agents on the server.
+The skill lands on the machine where you run `connect`, which is the server. For a client on another machine, copy the folder or file `connect` printed on its `skill ...:` line (for example `~/.claude/skills/haivemind/`) to the same path on that machine. Add `--no-skill` if you do not want it written on the server.
 
 ## Check it works
 
