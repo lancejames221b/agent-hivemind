@@ -1,5 +1,6 @@
 """One runnable check for the rooms service: python -m unittest -v test_rooms (from v3/)."""
 import json, os, re, tempfile, time, unittest
+from unittest import mock
 
 os.environ["HAIVEMIND_ROOMS_DIR"] = tempfile.mkdtemp(prefix="hvm-rooms-test-")
 os.environ["HAIVEMIND_ROOMS_HOSTS"] = "testserver,testserver:*,127.0.0.1:*"
@@ -125,6 +126,44 @@ class Rooms(unittest.TestCase):
         names = {t["name"] for t in server.rpc(r.text)["result"]["tools"]}
         self.assertEqual(names, {"inbox", "search_memories", "get_recent_memories", "retrieve_memory", "store_memory",
                                  "update_memory", "delete_memory", "handoff", "update_handoff"})
+
+    def test_12_valid_token_survives_a_flood(self):
+        server.fails.clear(); server.calls.clear()
+        codes = [call(self.c, "hvm_r_bad", "inbox") for _ in range(12)]
+        self.assertEqual(codes[-1], 429)
+        self.assertEqual(call(self.c, self.owner, "inbox")["you"], "alice")
+        server.fails.clear(); server.calls.clear()
+
+    def test_13_join_misses_are_limited(self):
+        server.fails.clear(); server.calls.clear()
+        before = R.db.execute("select count(*) from audit where event='redeem_fail'").fetchone()[0]
+        codes = [self.c.post("/join/nope").status_code for _ in range(12)]
+        self.assertEqual(codes, [404] * 10 + [429] * 2)
+        after = R.db.execute("select count(*) from audit where event='redeem_fail'").fetchone()[0]
+        self.assertEqual(after - before, 10)
+        code = R.invite("gg", "erin")
+        g = self.c.get(f"/join/{code}")
+        self.assertEqual(g.status_code, 200)
+        self.assertIn("frame-ancestors 'none'", g.headers["content-security-policy"])
+        self.assertEqual(g.headers["cache-control"], "no-store")
+        server.fails.clear(); server.calls.clear()
+
+    def test_14_forwarded_for_last_hop(self):
+        scope = {"client": ("127.0.0.1", 1), "headers": [(b"x-forwarded-for", b"6.6.6.6, 100.64.0.9"), (b"tailscale-user-login", b"a@example.com")]}
+        self.assertEqual(server.peer(scope), "100.64.0.9")
+        self.assertEqual(server.source(scope), "a@example.com")
+        scope["client"] = ("203.0.113.5", 1)
+        self.assertEqual(server.peer(scope), "203.0.113.5")
+        self.assertEqual(server.source(scope), "203.0.113.5")
+
+    def test_15_guest_request_limit(self):
+        server.fails.clear(); server.calls.clear()
+        with mock.patch.object(server, "REQ_LIMIT", 5):
+            codes = [call(self.c, self.bob, "inbox") for _ in range(6)]
+            self.assertEqual(codes[:5], [codes[0]] * 5)
+            self.assertEqual(codes[-1], 429)
+        self.assertIsInstance(call(self.c, self.owner, "inbox"), dict)
+        server.fails.clear(); server.calls.clear()
 
 
 if __name__ == "__main__":

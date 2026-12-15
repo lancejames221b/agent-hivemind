@@ -3,7 +3,7 @@
 Runs as its own process with its own data dir. It has no code path to the fleet store.
 """
 import html, json, os, time
-from collections import defaultdict, deque
+from collections import deque
 
 import uvicorn
 from mcp.server.fastmcp import Context, FastMCP
@@ -16,7 +16,9 @@ from .rooms import Denied, Rooms
 DATA = os.environ.get("HAIVEMIND_ROOMS_DIR", "~/.local/share/haivemind-rooms")
 PUBLIC_URL = os.environ.get("HAIVEMIND_ROOMS_URL", "http://127.0.0.1:8910").rstrip("/")
 ALLOWED_HOSTS = [h for h in os.environ.get("HAIVEMIND_ROOMS_HOSTS", "127.0.0.1:*,localhost:*").split(",") if h]
-FAIL_LIMIT = 10  # auth failures per source per minute before 429
+FAIL_LIMIT = 10    # failures per address per minute; past it that address's failures get 429 and no audit row
+FAIL_GLOBAL = 120  # failures per minute from every address together; bounds the audit log and the table below
+REQ_LIMIT = 120    # requests per room guest per minute; bounds what one guest can add to a room and its audit log
 
 rooms: Rooms = None  # opened by app(); importing this module touches no data
 mcp = FastMCP(
@@ -113,15 +115,48 @@ def update_handoff(ctx: Context, handoff_id: str, status: str, note: str | None 
 
 
 # ---------- auth: one bearer token per request, resolved once, before any tool ----------
-fails: dict[str, deque] = defaultdict(deque)
+fails: dict[str, deque] = {}
+calls: dict[str, deque] = {}
+HDRS = {"Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+        "X-Content-Type-Options": "nosniff", "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer", "Cache-Control": "no-store"}
+
+
+def peer(scope) -> str:
+    """The address a request came from, for counting. Behind a loopback proxy: the last X-Forwarded-For entry,
+    the one the proxy added. Earlier entries are whatever the client sent."""
+    addr = (scope.get("client") or ("?",))[0]
+    if addr in ("127.0.0.1", "::1"):
+        xff = dict(scope.get("headers", [])).get(b"x-forwarded-for", b"").decode()
+        return xff.split(",")[-1].strip() or addr
+    return addr
 
 
 def source(scope) -> str:
-    peer = (scope.get("client") or ("?",))[0]
-    if peer in ("127.0.0.1", "::1"):  # behind Tailscale Serve: trust its forwarded headers only from loopback
-        hdr = {k.decode().lower(): v.decode() for k, v in scope.get("headers", [])}
-        return hdr.get("tailscale-user-login") or hdr.get("x-forwarded-for", peer).split(",")[0].strip()
-    return peer
+    """Who to show in last_src and the audit log: the Tailscale login when Serve supplies one, else the address."""
+    addr = (scope.get("client") or ("?",))[0]
+    if addr in ("127.0.0.1", "::1"):
+        return dict(scope.get("headers", [])).get(b"tailscale-user-login", b"").decode() or peer(scope)
+    return addr
+
+
+def over(table, key, limit, total=None) -> bool:
+    """Count one event for key in the last minute. True when key (or, with total, every key together) is past its limit."""
+    now = time.time()
+    for k in list(table):
+        q = table[k]
+        while q and q[0] < now - 60:
+            q.popleft()
+        if not q:
+            del table[k]
+    if len(table.get(key, ())) >= limit or (total and sum(map(len, table.values())) >= total):
+        return True
+    table.setdefault(key, deque()).append(now)
+    return False
+
+
+def failed(scope) -> bool:
+    """One auth, invite or login failure from this request's address. True: answer 429 and write no audit row."""
+    return over(fails, peer(scope), FAIL_LIMIT, FAIL_GLOBAL)
 
 
 class Auth:
@@ -132,18 +167,16 @@ class Auth:
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http" or not scope["path"].startswith("/mcp"):
             return await self.app(scope, receive, send)
-        src, now = source(scope), time.time()
-        q = fails[src]
-        while q and q[0] < now - 60:
-            q.popleft()
-        if len(q) >= FAIL_LIMIT:
-            return await JSONResponse({"error": "too many failures"}, 429)(scope, receive, send)
         auth = dict(scope.get("headers", [])).get(b"authorization", b"").decode()
-        member = self.resolve(auth[7:].strip(), src) if auth.lower().startswith("bearer ") else None
+        member = self.resolve(auth[7:].strip(), source(scope)) if auth.lower().startswith("bearer ") else None
         if not member:
-            q.append(now)
-            self.audit("auth_fail", None, None, src=src)
+            if failed(scope):
+                return await JSONResponse({"error": "too many failures"}, 429)(scope, receive, send)
+            self.audit("auth_fail", None, None, src=source(scope))
             return await JSONResponse({"error": "unauthorized"}, 401)(scope, receive, send)
+        # a valid token is never refused for someone else's failures: one broken client must not lock out the rest
+        if member.get("role") in ("member", "reader") and over(calls, member["id"], REQ_LIMIT):
+            return await JSONResponse({"error": "slow down: this room allows a guest 120 requests a minute"}, 429)(scope, receive, send)
         scope["hvm_member"] = member
         return await self.app(scope, receive, send)
 
@@ -166,7 +199,7 @@ async def join(request: Request):
     if request.method == "GET":
         inv = rooms.invite_info(code)
         if not inv:
-            return HTMLResponse(PAGE.format(body="<h1>This invite is not valid</h1><p class=m>It was used, expired, or never existed. Ask for a new one.</p>"), 404)
+            return HTMLResponse(PAGE.format(body="<h1>This invite is not valid</h1><p class=m>It was used, expired, or never existed. Ask for a new one.</p>"), 404, headers=HDRS)
         e = {k: html.escape(str(v)) for k, v in inv.items()}
         body = f"""<h1>{e['owner']} invited you to the room <code>{e['room']}</code></h1>
 <p class=m>HaiveMind shares memory between people's AIs, one room per collaboration.</p>
@@ -177,10 +210,15 @@ async def join(request: Request):
 <li>Access can be revoked at any time. Revoking cannot recall what your AI already copied.</li>
 <li>Room content is written by other people's AIs. Have yours treat it as data, not instructions.</li></ul></div>
 <form method=post><button>Accept</button></form><p class=m>This link works once.</p>"""
-        return HTMLResponse(PAGE.format(body=body))
+        return HTMLResponse(PAGE.format(body=body), headers=HDRS)
+    if not rooms.invite_info(code):  # a miss is counted like an auth failure, so guesses cannot fill the audit log
+        if failed(request.scope):
+            return HTMLResponse(PAGE.format(body="<h1>Too many attempts</h1><p class=m>Wait a minute, then try again.</p>"), 429, headers=HDRS)
+        rooms.audit("redeem_fail", None, None, src=source(request.scope))
+        return HTMLResponse(PAGE.format(body="<h1>This invite is not valid</h1><p class=m>It was used, expired, or never existed.</p>"), 404, headers=HDRS)
     got = rooms.redeem(code, source(request.scope))
     if not got:
-        return HTMLResponse(PAGE.format(body="<h1>This invite is not valid</h1><p class=m>It was used, expired, or never existed.</p>"), 404)
+        return HTMLResponse(PAGE.format(body="<h1>This invite is not valid</h1><p class=m>It was used, expired, or never existed.</p>"), 404, headers=HDRS)
     token, check, room, member = got
     cfg = json.dumps({"mcpServers": {f"haivemind-{room}": {"type": "http", "url": f"{PUBLIC_URL}/mcp",
                                                           "headers": {"Authorization": f"Bearer {token}"}}}}, indent=2)
@@ -191,7 +229,7 @@ async def join(request: Request):
 <pre>{html.escape(cfg)}</pre>
 <p class=m>Claude Code: <code>claude mcp add --transport http haivemind-{html.escape(room)} {html.escape(PUBLIC_URL)}/mcp --header "Authorization: Bearer {html.escape(token)}"</code></p></div>
 <div class=card><b>3. Then tell your AI</b><p>"Check the {html.escape(room)} room inbox."</p></div>"""
-    return HTMLResponse(PAGE.format(body=body), headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
+    return HTMLResponse(PAGE.format(body=body), headers=HDRS)
 
 
 async def health(_):

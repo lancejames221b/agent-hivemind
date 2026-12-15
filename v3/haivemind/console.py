@@ -10,6 +10,7 @@ from starlette.responses import HTMLResponse, RedirectResponse, Response
 
 from . import __version__
 from .rooms import Denied, Rooms, h
+from .server import failed
 
 ACTOR = "console"
 COOKIE = "hvm_console"
@@ -201,6 +202,8 @@ def mount(app, store, link, hosts, remote=False, tailscale_users=()):
         now = time.time()
         if store.db.execute("update console_login set used=? where code_hash=? and used is null and expires>?",
                             (now, h(req.path_params["code"]), now)).rowcount != 1:
+            if failed(req.scope):
+                return resp(layout("Login", "", "<h1>Too many attempts</h1><p class=muted>Wait a minute, then try again.</p>", theme=theme_of(req)), 429)
             store.audit("console_login_fail", None, ACTOR)
             return resp(layout("Login", "", "<h1>This login link is not valid</h1><p class=muted>It was used or it expired. "
                                             "Run <span class=mono>haivemind console</span> for a new one.</p>", theme=theme_of(req)), 403)

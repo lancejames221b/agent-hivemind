@@ -5,7 +5,7 @@ TMP = tempfile.mkdtemp(prefix="hvm-console-test-")
 os.environ["HAIVEMIND_ROOMS_URL"] = "http://127.0.0.1:8910"
 
 from starlette.testclient import TestClient  # noqa: E402
-from haivemind import console, fleet  # noqa: E402
+from haivemind import console, fleet, server  # noqa: E402
 from haivemind.rooms import Rooms, h  # noqa: E402
 
 BASE = "http://127.0.0.1:8900"
@@ -45,6 +45,10 @@ class Console(unittest.TestCase):
         self.S.db.execute("update console_login set expires=? where code_hash=?", (time.time() - 1, h(old)))
         self.assertEqual(client().get(f"/console/login/{old}").status_code, 403)  # expired
         self.assertEqual(client().get("/console/login/made-up").status_code, 403)
+        server.fails.clear()
+        codes = [client().get("/console/login/bad").status_code for _ in range(12)]
+        self.assertEqual(codes, [403] * 10 + [429] * 2)
+        server.fails.clear()
 
     def test_cookie_required_and_tokens_do_not_cross(self):
         self.assertEqual(client().get("/console").status_code, 401)
