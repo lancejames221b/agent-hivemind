@@ -181,6 +181,20 @@ class Rooms(unittest.TestCase):
         self.assertTrue(a.audit_verify()[0])
         self.assertEqual(a.db.execute("select count(*) from audit").fetchone()[0], 400)
 
+    def test_17_second_invite_replaces_the_first(self):
+        first = R.invite("gg", "dave")
+        second = R.invite("gg", "dave")
+        self.assertIsNone(R.invite_info(first))
+        self.assertIsNotNone(R.invite_info(second))
+        got = R.redeem(second)
+        self.assertEqual(got[3], "dave")
+
+    def test_18_refused_note_changes_nothing(self):
+        hid = call(self.c, self.bob, "handoff", to="alice", title="t18", current_state="s", next_work="n")["handoff_id"]
+        res = call(self.c, self.bob, "update_handoff", handoff_id=hid, status="done", note="password=hunter2hunter2")
+        self.assertIn("error", str(res))
+        self.assertEqual(R.db.execute("select status from handoffs where id=?", (hid,)).fetchone()[0], "open")
+
 
 if __name__ == "__main__":
     unittest.main()

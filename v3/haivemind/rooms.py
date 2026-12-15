@@ -164,6 +164,7 @@ class Rooms(Audited):
             raise Denied(f"{member} already has a seat in {room}")
         code = secrets.token_urlsafe(32)
         now = time.time()
+        self.db.execute("update invites set redeemed=? where room=? and member=? and redeemed is null", (now, room, member))  # newest invite wins
         self.db.execute("insert into invites values(?,?,?,?,?,?,null)", (h(code), room, member, role, now, now + INVITE_HOURS * 3600))
         self.audit("invite", room, actor, member=member, role=role)
         return code
@@ -410,11 +411,10 @@ class Rooms(Audited):
         r = self.db.execute("select * from handoffs where id=? and room=?", (handoff_id, m["room"])).fetchone()
         if not r or m["name"] not in (r["to_member"], r["from_member"]):
             raise Denied("no such handoff for you in this room")
+        res = self.store(m, f"[{handoff_id} {status}] {note}", category="handoff", source="fleet") if note else None  # refused: nothing changes
         self.db.execute("update handoffs set status=?, updated=? where id=?", (status, time.time(), handoff_id))
-        if note:
-            self.store(m, f"[{handoff_id} {status}] {note}", category="handoff", source="fleet")
         self.audit("handoff_status", m["room"], m["name"], handoff=handoff_id, status=status)
-        return {"status": status, "handoff_id": handoff_id}
+        return {"status": status, "handoff_id": handoff_id} | ({"note": res} if res else {})
 
     def _handoff(self, r):
         f = json.loads(r["fields"])
