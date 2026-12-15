@@ -60,7 +60,7 @@ Each line starts with `ok`, `WARN` or `FAIL`. A `FAIL` means fix it now. A `WARN
 
 ### The console
 
-The console is a web page for you, the owner. It needs a login. Until you log in, every page says "Signed out".
+The console is a web page for you, the owner. It needs a login. Until you log in, every page says "Signed out". Set `owner = "Your name"` in `config.toml` if you want your name in the header, and open Help in the console for a short tour.
 
 ```sh
 haivemind console

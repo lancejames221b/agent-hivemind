@@ -61,7 +61,9 @@ Sharing takes two steps, a preview and a confirm, and the room's share policy de
 
 ## Owner console
 
-The console needs a login: every page answers 401 until you open a one-time link. `haivemind console` prints a one-time login link (5 minutes, single use) to `/console` on the fleet server: Home, Memories (search, edit, delete), Rooms (invite, approve by check code, renew, revoke, held shares), Audit, Settings (machine tokens, room policy). It answers loopback clients only, plus requests Tailscale Serve forwards from the logins in `console_tailscale_users` (Funnel traffic is always refused), unless `console_remote = true`; MCP tokens do not open it and its cookie does not open `/mcp`. Every change it makes is in the audit chain with actor `console`.
+The console needs a login: every page answers 401 until you open a one-time link. `haivemind console` prints a one-time login link (5 minutes, single use) to `/console` on the fleet server: Home, Memories (search, edit, delete), Rooms (invite, approve by check code, renew, revoke, held shares), Audit (a plain history of who did what), Help, Settings (machine tokens, room policy). It answers loopback clients only, plus requests Tailscale Serve forwards from the logins in `console_tailscale_users` (Funnel traffic is always refused), unless `console_remote = true`; MCP tokens do not open it and its cookie does not open `/mcp`. Every change it makes is in the audit chain with actor `console`.
+
+Set `owner = "Your name"` in `config.toml` to show your name in the header; restart the server after you change the file.
 
 ## Other commands
 
