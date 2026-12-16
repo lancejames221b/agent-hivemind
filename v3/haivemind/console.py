@@ -358,7 +358,8 @@ def mount(app, store, link, hosts, remote=False, tailscale_users=(), owner="Owne
                 store.audit("console_login", None, ACTOR, method="tailscale", tailscale_user=req.headers["tailscale-user-login"])
                 return open_session(req)
             if not row:
-                return resp(layout("Signed out", "", signin_body(), theme=theme_of(req)), 401)
+                who = f"Tailscale Serve says you are {req.headers['tailscale-user-login']}. Automatic sign-in is off." if req.state.tailnet else ""
+                return resp(layout("Signed out", "", signin_body(who), theme=theme_of(req)), 401)
             s, f = {"csrf": row["csrf"], "sid": sid, "owner": owner, "theme": theme_of(req), "path": req.url.path + (f"?{req.url.query}" if req.url.query else "")}, {}
             if req.method == "POST":
                 origin = req.headers.get("origin")

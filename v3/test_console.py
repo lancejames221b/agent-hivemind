@@ -355,6 +355,9 @@ class AuthenticatorSignIn(unittest.TestCase):
         self.assertEqual(serve().get("/console", headers=me).status_code, 403)
         APP = mk(False, True)  # socket without auto: Serve is believed for the old one-time-link login, no auto sign-in
         self.assertEqual(serve().get("/console", headers=me).status_code, 401)
+        APP = mk(False, True)
+        self.assertIn("owner@example.com", serve().get("/console", headers=me).text)  # the trial page names who Serve saw
+        self.assertNotIn("Tailscale Serve says", client().get("/console", headers={"host": "127.0.0.1:8900"}).text)
         APP = mk(True, True)
         r = serve().get("/console", headers=me)
         self.assertEqual(r.status_code, 303); self.assertIn(console.COOKIE, r.cookies)
