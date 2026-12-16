@@ -832,7 +832,7 @@ def mount(app, store, link, hosts, remote=False, tailscale_users=(), owner="Owne
         t = table(("Passkey", "Added", "Last used", ""), [(f"<tr><td>{e(r['name'])}</td><td>{when(r['created'])}</td><td>{when(r['used'])}</td><td class=\"act\">"
                   + form(s, "/console/settings/passkey-remove", hidden(id=r["cred_id"]) + "<button class=danger>Remove</button>", "inline") + "</td></tr>")
                   for r in rows], "No passkeys yet.") if rows else ""
-        return (f'<section class="card pad stack">{t}<p><label>Name <input id="pk-name" maxlength="40" placeholder="Lance\'s phone"></label> '
+        return (f'<section class="card pad stack">{t}<p><label>Name <input id="pk-name" maxlength="40" placeholder="My phone"></label> '
                 f'<button class="primary" data-passkey-add data-csrf="{e(s["csrf"])}">Add a passkey on this device</button></p><p id="pk-msg" class="muted"></p>'
                 '<script src="/console/passkey.js"></script></section>')
 
