@@ -10,7 +10,7 @@ from starlette.responses import HTMLResponse, RedirectResponse, Response
 
 from . import __version__
 from .rooms import Denied, Rooms, h
-from .server import failed
+from .server import SERVE_PEER, failed
 
 ACTOR = "console"
 COOKIE = "hvm_console"
@@ -318,10 +318,11 @@ def confirm(s, action, back, text, button, **fields):
                    f'<a class="btn" href="{e(back)}">Cancel</a>') + "</section>")
 
 
-def mount(app, store, link, hosts, remote=False, tailscale_users=(), owner="Owner", tailscale_auto=False):
+def mount(app, store, link, hosts, remote=False, tailscale_users=(), owner="Owner", tailscale_auto=False, tailscale_socket=False):
     """Add /console routes to the fleet app. remote=False: loopback clients only, no proxied requests, except
     requests Tailscale Serve proxies from one of tailscale_users (its Tailscale-User-Login header; never Funnel)."""
     store.db.executescript(SCHEMA)
+    tailscale_auto = tailscale_auto and tailscale_socket  # no code needed only when the identity cannot be faked: socket mode
     rooms_url = os.environ.get("HAIVEMIND_ROOMS_URL", "http://127.0.0.1:8910").rstrip("/")
     opened = []
 
@@ -337,10 +338,12 @@ def mount(app, store, link, hosts, remote=False, tailscale_users=(), owner="Owne
         async def ep(req):
             peer = req.client.host if req.client else ""
             proxied = any(k in req.headers for k in ("x-forwarded-for", "forwarded", "tailscale-user-login"))
-            local = peer in ("127.0.0.1", "::1")
-            # Serve connects from loopback and sets the login of the tailnet user; Funnel (public) traffic has no login
+            # Serve sets the login of the tailnet user; Funnel (public) traffic has no login. With a Serve socket
+            # the login is believed only from that socket (tailscaled's uid); a loopback TCP header is then ignored.
+            local = peer == SERVE_PEER if tailscale_socket else peer in ("127.0.0.1", "::1")
             req.state.tailnet = (local and req.headers.get("tailscale-user-login") in tailscale_users
                                  and "tailscale-funnel-request" not in req.headers)
+            local = local or peer in ("127.0.0.1", "::1")
             if not remote and not req.state.tailnet and (not local or proxied):
                 return resp(layout("Refused", "", "<h1>The console answers loopback clients only</h1>", theme=theme_of(req)), 403)
             if not host_ok(req.headers.get("host", "")):

@@ -16,6 +16,7 @@ from .rooms import Denied, Rooms
 DATA = os.environ.get("HAIVEMIND_ROOMS_DIR", "~/.local/share/haivemind-rooms")
 PUBLIC_URL = os.environ.get("HAIVEMIND_ROOMS_URL", "http://127.0.0.1:8910").rstrip("/")
 ALLOWED_HOSTS = [h for h in os.environ.get("HAIVEMIND_ROOMS_HOSTS", "127.0.0.1:*,localhost:*").split(",") if h]
+SERVE_PEER = "tailscale-serve"  # client marker for a unix-socket connection from tailscaled (see tailsock.py)
 FAIL_LIMIT = 10    # failures per address per minute; past it that address's failures get 429 and no audit row
 FAIL_GLOBAL = 120  # failures per minute from every address together; bounds the audit log and the table below
 REQ_LIMIT = 120    # requests per room guest per minute; bounds what one guest can add to a room and its audit log
@@ -125,7 +126,7 @@ def peer(scope) -> str:
     """The address a request came from, for counting. Behind a loopback proxy: the last X-Forwarded-For entry,
     the one the proxy added. Earlier entries are whatever the client sent."""
     addr = (scope.get("client") or ("?",))[0]
-    if addr in ("127.0.0.1", "::1"):
+    if addr in ("127.0.0.1", "::1", SERVE_PEER):
         xff = dict(scope.get("headers", [])).get(b"x-forwarded-for", b"").decode()
         return xff.split(",")[-1].strip() or addr
     return addr
@@ -134,7 +135,7 @@ def peer(scope) -> str:
 def source(scope) -> str:
     """Who to show in last_src and the audit log: the Tailscale login when Serve supplies one, else the address."""
     addr = (scope.get("client") or ("?",))[0]
-    if addr in ("127.0.0.1", "::1"):
+    if addr in ("127.0.0.1", "::1", SERVE_PEER):
         return dict(scope.get("headers", [])).get(b"tailscale-user-login", b"").decode() or peer(scope)
     return addr
 

@@ -345,21 +345,50 @@ class AuthenticatorSignIn(unittest.TestCase):
             self.post(client(), "aaaa-bbbb-cccc")
         self.assertEqual(self.post(client(), good).status_code, 429)
 
-    def test_tailscale_auto_sign_in_is_opt_in_and_owner_only(self):
+    def test_tailscale_auto_sign_in_needs_the_serve_socket(self):
         me = {"host": "127.0.0.1:8900", "tailscale-user-login": "owner@example.com"}
-        mk = lambda auto: fleet.app(self.S, fleet.RoomLink(TMP + "/rooms-totp", "http://127.0.0.1:9"), ["127.0.0.1:*"],
-                                    console_tailscale_users=("owner@example.com",), tailscale_auto=auto)
+        mk = lambda auto, sock: fleet.app(self.S, fleet.RoomLink(TMP + "/rooms-totp", "http://127.0.0.1:9"), ["127.0.0.1:*"],
+                                          console_tailscale_users=("owner@example.com",), tailscale_auto=auto, tailscale_socket=sock)
+        serve = lambda: client(server.SERVE_PEER)  # what tailsock marks a connection from tailscaled
         global APP
-        APP = mk(False)
-        self.assertEqual(client().get("/console", headers=me).status_code, 401)  # off by default
-        APP = mk(True)
-        r = client().get("/console", headers=me)
+        APP = mk(True, False)  # auto without the socket does nothing, even for a request that looks like Serve
+        self.assertEqual(serve().get("/console", headers=me).status_code, 403)
+        APP = mk(False, True)  # socket without auto: Serve is believed for the old one-time-link login, no auto sign-in
+        self.assertEqual(serve().get("/console", headers=me).status_code, 401)
+        APP = mk(True, True)
+        r = serve().get("/console", headers=me)
         self.assertEqual(r.status_code, 303); self.assertIn(console.COOKIE, r.cookies)
-        other = dict(me, **{"tailscale-user-login": "someone@example.com"})
-        self.assertEqual(client().get("/console", headers=other).status_code, 403)
-        self.assertEqual(client().get("/console", headers=dict(me, **{"tailscale-funnel-request": "?1"})).status_code, 403)
-        self.assertEqual(client("100.64.0.9").get("/console", headers=me).status_code, 403)  # not from Serve on loopback
-        self.assertEqual(client().post("/console/logout", headers=me).status_code, 401)
+        self.assertEqual(serve().get("/console", headers=dict(me, **{"tailscale-user-login": "someone@example.com"})).status_code, 403)
+        self.assertEqual(serve().get("/console", headers=dict(me, **{"tailscale-funnel-request": "?1"})).status_code, 403)
+        self.assertEqual(client("unix-other").get("/console", headers=me).status_code, 403)  # a non-root local connection to the socket
+        # the old hole: a local program on the loopback port forging the header
+        self.assertEqual(client().get("/console", headers=me).status_code, 403)
+        self.assertEqual(client().get("/console", headers={"host": "127.0.0.1:8900"}).status_code, 401)  # plain loopback still reaches the sign-in page
+        self.assertEqual(client("100.64.0.9").get("/console", headers=me).status_code, 403)
+
+    def test_real_unix_socket_marks_only_root_as_serve(self):
+        import httpx, os
+        from haivemind import tailsock
+        app = fleet.app(self.S, fleet.RoomLink(TMP + "/rooms-totp", "http://127.0.0.1:9"), ["127.0.0.1:*"],
+                        console_tailscale_users=("owner@example.com",), tailscale_auto=True, tailscale_socket=True)
+        path = tempfile.mkdtemp(prefix="hvm-sock-") + "/ts.sock"
+        me = {"host": "127.0.0.1:8900", "tailscale-user-login": "owner@example.com"}
+        old = tailsock.TRUSTED_UID
+        try:
+            srv = tailsock.start(app, path)
+            self.assertEqual(oct(os.stat(path).st_mode & 0o777), "0o600")
+            call = lambda: httpx.Client(transport=httpx.HTTPTransport(uds=path), base_url="http://127.0.0.1:8900").get("/console", headers=me, follow_redirects=False)
+            tailsock.TRUSTED_UID = os.getuid() + 1  # we are not "tailscaled": refused
+            self.assertEqual(call().status_code, 403)
+            tailsock.TRUSTED_UID = os.getuid()  # now we are
+            self.assertEqual(call().status_code, 303)
+        finally:
+            tailsock.TRUSTED_UID = old
+            srv.should_exit = True
+        open(path + ".x", "w").close()
+        with self.assertRaises(RuntimeError):
+            tailsock.start(app, path + ".x")  # not a socket: never deleted
+        self.assertTrue(os.path.exists(path + ".x"))
 
     def test_secret_never_shown_by_the_console(self):
         secret, _ = console.totp_setup(self.S)
