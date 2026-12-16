@@ -3,6 +3,7 @@
 SQLite is the record, FTS5 the default index. Room content never lands in this store: inbox, share and
 handoff are loopback calls into the rooms process with the owner's room token, through that room's policy.
 """
+import asyncio
 import datetime, json, re, secrets, sqlite3, sys, time, urllib.error, urllib.request, uuid
 from pathlib import Path
 
@@ -498,7 +499,8 @@ def app(store, link, allowed_hosts, console_remote=False, console_tailscale_user
 def serve(store, link, host, port, allowed_hosts, console_remote=False, console_tailscale_users=(), owner="Owner", tailscale_auto=False, tailscale_socket="", console_origins=()):
     # ponytail: tools are sync and run on the event loop, so one request at a time; fine for one person's machines
     a = app(store, link, allowed_hosts, console_remote, console_tailscale_users, owner, tailscale_auto, bool(tailscale_socket), console_origins)
-    if tailscale_socket:  # also listen on a unix socket for tailscaled, the only place a Tailscale login is believed
+    main = uvicorn.Server(uvicorn.Config(a, host=host, port=port, log_level="warning", proxy_headers=False))
+    if tailscale_socket:  # also a console socket for tailscaled, the only place a Tailscale login is believed
         from . import tailsock
-        tailsock.start(a, tailscale_socket)
-    uvicorn.run(a, host=host, port=port, log_level="warning", proxy_headers=False)
+        return asyncio.run(tailsock.both(main, a, tailscale_socket))
+    main.run()

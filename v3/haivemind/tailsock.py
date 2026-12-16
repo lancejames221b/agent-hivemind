@@ -4,9 +4,11 @@ Serve reaches us from loopback and adds Tailscale-User-Login, but any local prog
 loopback port too. A unix socket can tell them apart: the kernel reports the uid of whoever connected (SO_PEERCRED),
 and tailscaled runs as root while a local agent does not. Connections from uid 0 are marked as coming from Serve
 (SERVE_PEER); any other connection to the socket gets the marker "unix-other" and is never trusted.
+The socket serves the console only, on the same event loop as the main listener: the store has one sqlite
+connection and no locks, so nothing may reach it from a second thread.
 Point Serve at it with: tailscale serve --bg unix:/path/to/tailscale.sock
 """
-import os, socket, stat, struct, threading, time
+import asyncio, contextlib, os, socket, stat, struct
 
 import uvicorn
 from uvicorn.protocols.http.h11_impl import H11Protocol
@@ -31,24 +33,42 @@ class ServeProtocol(H11Protocol):
         self.client = (SERVE_PEER if uid == TRUSTED_UID else "unix-other", 0)
 
 
-def start(asgi, path):
-    """Serve asgi on a 0600 unix socket in a background thread; returns once it is listening (or raises)."""
+class _Second(uvicorn.Server):
+    def capture_signals(self):  # the main server owns SIGINT and SIGTERM
+        return contextlib.nullcontext()
+
+
+def console_only(asgi):
+    async def only(scope, receive, send):
+        path = scope.get("path", "")
+        if scope["type"] == "http" and (path == "/console" or path.startswith("/console/")):
+            return await asgi(scope, receive, send)
+        await send({"type": "http.response.start", "status": 404, "headers": [(b"content-type", b"text/plain")]})
+        await send({"type": "http.response.body", "body": b"not found"})
+    return only
+
+
+async def both(main, asgi, path):
+    """Run the main uvicorn server and the 0600 console socket on one event loop until the main one exits."""
     path = os.path.expanduser(path)
     if os.path.lexists(path):
         if not stat.S_ISSOCK(os.lstat(path).st_mode):
             raise RuntimeError(f"{path} exists and is not a socket")
         os.unlink(path)
+    sock = _Second(uvicorn.Config(console_only(asgi), uds=path, http=ServeProtocol, log_level="warning", lifespan="off", proxy_headers=False))
     old = os.umask(0o177)
     try:
-        server = uvicorn.Server(uvicorn.Config(asgi, uds=path, http=ServeProtocol, log_level="warning", lifespan="off", proxy_headers=False))
-        threading.Thread(target=server.run, daemon=True, name="tailscale-socket").start()
-        for _ in range(100):  # wait for bind, under the same umask
-            if os.path.exists(path):
-                break
-            time.sleep(0.05)
-        else:
-            raise RuntimeError(f"unix socket {path} did not start")
+        task = asyncio.create_task(sock.serve())
+        while not sock.started:  # wait for bind, under the same umask
+            if task.done():
+                task.result()
+                raise RuntimeError(f"unix socket {path} did not start")
+            await asyncio.sleep(0.01)
     finally:
         os.umask(old)
     os.chmod(path, 0o600)
-    return server
+    try:
+        await main.serve()
+    finally:
+        sock.should_exit = True
+        await task

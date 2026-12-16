@@ -375,27 +375,49 @@ class AuthenticatorSignIn(unittest.TestCase):
         self.assertEqual(client("100.64.0.9").get("/console", headers=me).status_code, 403)
 
     def test_real_unix_socket_marks_only_root_as_serve(self):
-        import httpx, os
+        import asyncio, httpx, os, threading, uvicorn
         from haivemind import tailsock
         app = fleet.app(self.S, fleet.RoomLink(TMP + "/rooms-totp", "http://127.0.0.1:9"), ["127.0.0.1:*"],
                         console_tailscale_users=("owner@example.com",), tailscale_auto=True, tailscale_socket=True)
+        threads = []
+
+        async def spy(scope, receive, send):
+            if scope["type"] == "http":
+                threads.append(threading.get_ident())
+            await app(scope, receive, send)
+
         path = tempfile.mkdtemp(prefix="hvm-sock-") + "/ts.sock"
         me = {"host": "127.0.0.1:8900", "tailscale-user-login": "owner@example.com"}
+        s = socket.socket(); s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]; s.close()
+        main = uvicorn.Server(uvicorn.Config(spy, host="127.0.0.1", port=port, log_level="warning", proxy_headers=False))
+        loop = threading.Thread(target=lambda: asyncio.run(tailsock.both(main, spy, path)), daemon=True)
         old = tailsock.TRUSTED_UID
         try:
-            srv = tailsock.start(app, path)
+            loop.start()
+            for _ in range(200):
+                if main.started:
+                    break
+                time.sleep(0.05)
+            self.assertTrue(main.started)
             self.assertEqual(oct(os.stat(path).st_mode & 0o777), "0o600")
-            call = lambda: httpx.Client(transport=httpx.HTTPTransport(uds=path), base_url="http://127.0.0.1:8900").get("/console", headers=me, follow_redirects=False)
+            sock = httpx.Client(transport=httpx.HTTPTransport(uds=path), base_url="http://127.0.0.1:8900")
+            call = lambda: sock.get("/console", headers=me, follow_redirects=False)
             tailsock.TRUSTED_UID = os.getuid() + 1  # we are not "tailscaled": refused
             self.assertEqual(call().status_code, 403)
+            sock.close(); sock = httpx.Client(transport=httpx.HTTPTransport(uds=path), base_url="http://127.0.0.1:8900")
             tailsock.TRUSTED_UID = os.getuid()  # now we are
             self.assertEqual(call().status_code, 303)
+            self.assertEqual(sock.post("/mcp", json={}, headers={"host": "127.0.0.1:8900"}).status_code, 404)  # console only
+            httpx.get(f"http://127.0.0.1:{port}/console")
+            self.assertEqual(len(set(threads)), 1, "both listeners must share one thread: one sqlite connection")
         finally:
             tailsock.TRUSTED_UID = old
-            srv.should_exit = True
+            main.should_exit = True
+            loop.join(10)
+        self.assertFalse(loop.is_alive())
         open(path + ".x", "w").close()
         with self.assertRaises(RuntimeError):
-            tailsock.start(app, path + ".x")  # not a socket: never deleted
+            asyncio.run(tailsock.both(main, app, path + ".x"))  # not a socket: never deleted
         self.assertTrue(os.path.exists(path + ".x"))
 
     def test_secret_never_shown_by_the_console(self):
