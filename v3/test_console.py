@@ -406,5 +406,180 @@ class AuthenticatorSignIn(unittest.TestCase):
                 self.assertNotIn(secret, c.get(path).text)
 
 
+class Authenticator:
+    """A software passkey: makes the registration and sign-in messages a browser would, so the server side can be checked."""
+    def __init__(self, origin):
+        from cryptography.hazmat.primitives.asymmetric import ec
+        self.ec, self.origin = ec, origin
+        self.key = ec.generate_private_key(ec.SECP256R1())
+        self.cred = os.urandom(32)
+        self.count = 0
+
+    @staticmethod
+    def cbor(v):
+        def head(major, n):
+            if n < 24: return bytes([major << 5 | n])
+            if n < 256: return bytes([major << 5 | 24, n])
+            return bytes([major << 5 | 25]) + n.to_bytes(2, "big")
+        if isinstance(v, int): return head(0, v) if v >= 0 else head(1, -1 - v)
+        if isinstance(v, bytes): return head(2, len(v)) + v
+        if isinstance(v, str): return head(3, len(v.encode())) + v.encode()
+        if isinstance(v, dict): return head(5, len(v)) + b"".join(Authenticator.cbor(k) + Authenticator.cbor(x) for k, x in v.items())
+        raise TypeError(v)
+
+    def client(self, kind, challenge, origin=None):
+        import json
+        return json.dumps({"type": kind, "challenge": challenge, "origin": origin or self.origin, "crossOrigin": False}).encode()
+
+    def auth_data(self, rp, flags, attested=False):
+        import hashlib
+        pub = self.key.public_key().public_numbers()
+        ad = hashlib.sha256(rp.encode()).digest() + bytes([flags]) + self.count.to_bytes(4, "big")
+        if attested:
+            cose = self.cbor({1: 2, 3: -7, -1: 1, -2: pub.x.to_bytes(32, "big"), -3: pub.y.to_bytes(32, "big")})
+            ad += bytes(16) + len(self.cred).to_bytes(2, "big") + self.cred + cose
+        return ad
+
+    def register(self, challenge, rp, flags=0x45, origin=None):
+        from haivemind.passkey import b64u
+        att = self.cbor({"fmt": "none", "attStmt": {}, "authData": self.auth_data(rp, flags, True)})
+        return {"clientDataJSON": b64u(self.client("webauthn.create", challenge, origin)), "attestationObject": b64u(att), "name": "Test phone"}
+
+    def sign_in(self, challenge, rp, flags=0x05, origin=None, count=None):
+        import hashlib
+        from cryptography.hazmat.primitives import hashes
+        from haivemind.passkey import b64u
+        self.count = self.count + 1 if count is None else count
+        cd = self.client("webauthn.get", challenge, origin)
+        ad = self.auth_data(rp, flags)
+        sig = self.key.sign(ad + hashlib.sha256(cd).digest(), self.ec.ECDSA(hashes.SHA256()))
+        return {"id": b64u(self.cred), "clientDataJSON": b64u(cd), "authenticatorData": b64u(ad), "signature": b64u(sig)}
+
+
+class Passkeys(unittest.TestCase):
+    ORIGIN = "https://box.example.ts.net:28900"
+    RP = "box.example.ts.net"
+
+    @classmethod
+    def setUpClass(cls):
+        global APP
+        cls.S = fleet.Store(TMP + "/fleet-pk", vectors=False)
+        cls.R = Rooms(TMP + "/rooms-pk")
+        APP = fleet.app(cls.S, fleet.RoomLink(TMP + "/rooms-pk", "http://127.0.0.1:9"), ["127.0.0.1:*", "box.example.ts.net"],
+                        console_origins=(cls.ORIGIN,))
+
+    def setUp(self):
+        global APP
+        APP = self.__class__.app = APP
+        server.fails.clear()
+        self.S.db.execute("delete from console_passkey"); self.S.db.execute("delete from console_challenge")
+
+    def hdr(self, origin=None):
+        return {"host": "127.0.0.1:8900", "origin": origin or self.ORIGIN}
+
+    def owner(self):
+        c = client()
+        r = c.get(f"/console/login/{console.login_code(self.S)}")
+        c.cookies.set(console.COOKIE, r.cookies[console.COOKIE])
+        return c
+
+    def enroll(self, auth=None):
+        import json
+        auth = auth or Authenticator(self.ORIGIN)
+        c = self.owner()
+        csrf_t = csrf(c.get("/console/settings").text)
+        o = c.post("/console/passkey/register-begin", data={"csrf": csrf_t}, headers=self.hdr()).json()
+        self.assertEqual(o["rpId"], self.RP)
+        r = c.post("/console/passkey/register-finish", data={"csrf": csrf_t, "data": json.dumps(auth.register(o["challenge"], self.RP))}, headers=self.hdr())
+        return auth, r, o
+
+    def login(self, auth, **kw):
+        import json
+        c = client()
+        o = c.post("/console/login/passkey/begin", headers=self.hdr()).json()
+        data = auth.sign_in(o["challenge"], self.RP, **kw)
+        return c.post("/console/login/passkey/finish", data={"data": json.dumps(data)}, headers=self.hdr()), o
+
+    def test_off_without_origins(self):
+        APP2 = fleet.app(self.S, fleet.RoomLink(TMP + "/rooms-pk", "http://127.0.0.1:9"), ["127.0.0.1:*"])
+        c = TestClient(APP2, base_url=BASE, client=("127.0.0.1", 5), follow_redirects=False)
+        self.assertEqual(c.post("/console/login/passkey/begin", headers=self.hdr()).status_code, 400)
+
+    def test_enroll_then_sign_in(self):
+        auth, r, _ = self.enroll()
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(self.S.db.execute("select count(*) from console_passkey").fetchone()[0], 1)
+        page = client().get("/console").text
+        self.assertIn("Sign in with a passkey", page)
+        r, _ = self.login(auth)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertIn(console.COOKIE, r.cookies)
+        c = client(); c.cookies.set(console.COOKIE, r.cookies[console.COOKIE])
+        self.assertEqual(c.get("/console").status_code, 200)
+        self.assertIn("passkey", c.get("/console/audit").text.lower())
+
+    def test_refuses_the_wrong_things(self):
+        import json
+        auth, _, _ = self.enroll()
+        # unverified user (no UV flag), wrong site, wrong origin, bad signature, replayed challenge, other key
+        self.assertEqual(self.login(auth, flags=0x01)[0].status_code, 403)
+        c = client(); o = c.post("/console/login/passkey/begin", headers=self.hdr()).json()
+        good = auth.sign_in(o["challenge"], self.RP)
+        self.assertEqual(c.post("/console/login/passkey/finish", data={"data": json.dumps(dict(good, signature=good["signature"][:-4] + "AAAA"))}, headers=self.hdr()).status_code, 403)
+        o = c.post("/console/login/passkey/begin", headers=self.hdr()).json()
+        self.assertEqual(c.post("/console/login/passkey/finish", data={"data": json.dumps(auth.sign_in(o["challenge"], "evil.example"))}, headers=self.hdr()).status_code, 403)
+        o = c.post("/console/login/passkey/begin", headers=self.hdr()).json()
+        self.assertEqual(c.post("/console/login/passkey/finish", data={"data": json.dumps(auth.sign_in(o["challenge"], self.RP, origin="https://evil.example"))}, headers=self.hdr()).status_code, 403)
+        o = c.post("/console/login/passkey/begin", headers=self.hdr()).json()
+        data = auth.sign_in(o["challenge"], self.RP)
+        self.assertEqual(c.post("/console/login/passkey/finish", data={"data": json.dumps(data)}, headers=self.hdr()).status_code, 200)
+        self.assertEqual(c.post("/console/login/passkey/finish", data={"data": json.dumps(data)}, headers=self.hdr()).status_code, 403)  # challenge spent
+        stranger = Authenticator(self.ORIGIN)
+        o = c.post("/console/login/passkey/begin", headers=self.hdr()).json()
+        self.assertEqual(c.post("/console/login/passkey/finish", data={"data": json.dumps(stranger.sign_in(o["challenge"], self.RP))}, headers=self.hdr()).status_code, 403)
+        # a counter that goes backwards means a cloned key
+        self.assertEqual(self.login(auth, count=1)[0].status_code, 403)
+        # begin from an address that is not in console_origins
+        self.assertEqual(c.post("/console/login/passkey/begin", headers=self.hdr("https://evil.example")).status_code, 400)
+
+    def test_challenge_expires(self):
+        import json
+        auth, _, _ = self.enroll()
+        c = client(); o = c.post("/console/login/passkey/begin", headers=self.hdr()).json()
+        self.S.db.execute("update console_challenge set expires=?", (time.time() - 1,))
+        self.assertEqual(c.post("/console/login/passkey/finish", data={"data": json.dumps(auth.sign_in(o["challenge"], self.RP))}, headers=self.hdr()).status_code, 403)
+
+    def test_registration_needs_a_signed_in_owner_and_user_verification(self):
+        import json
+        auth = Authenticator(self.ORIGIN)
+        self.assertEqual(client().post("/console/passkey/register-begin", data={"csrf": "x"}, headers=self.hdr()).status_code, 401)
+        c = self.owner(); t = csrf(c.get("/console/settings").text)
+        o = c.post("/console/passkey/register-begin", data={"csrf": t}, headers=self.hdr()).json()
+        weak = c.post("/console/passkey/register-finish", data={"csrf": t, "data": json.dumps(auth.register(o["challenge"], self.RP, flags=0x41))}, headers=self.hdr())
+        self.assertEqual(weak.status_code, 400)  # not user-verified
+        self.assertEqual(self.S.db.execute("select count(*) from console_passkey").fetchone()[0], 0)
+        o = c.post("/console/passkey/register-begin", data={"csrf": t}, headers=self.hdr()).json()
+        self.assertEqual(c.post("/console/passkey/register-finish", data={"csrf": "wrong", "data": json.dumps(auth.register(o["challenge"], self.RP))}, headers=self.hdr()).status_code, 403)
+        self.assertEqual(c.post("/console/passkey/register-finish", data={"csrf": t, "data": "{not json"}, headers=self.hdr()).status_code, 400)
+
+    def test_settings_lists_and_removes(self):
+        auth, _, _ = self.enroll()
+        c = self.owner(); page = c.get("/console/settings").text
+        self.assertIn("Test phone", page)
+        cid = re.search(r'name="id" value="([^"]+)"', page).group(1)
+        t = csrf(page)
+        ask = c.post("/console/settings/passkey-remove", data={"csrf": t, "id": cid})
+        self.assertEqual(self.S.db.execute("select count(*) from console_passkey").fetchone()[0], 1)
+        c.post("/console/settings/passkey-remove", data={"csrf": t, "id": cid, "sure": "yes"})
+        self.assertEqual(self.S.db.execute("select count(*) from console_passkey").fetchone()[0], 0)
+        self.assertEqual(client().post("/console/login/passkey/begin", headers=self.hdr()).status_code, 400)  # none left to sign in with
+
+    def test_cbor_rejects_junk(self):
+        from haivemind.passkey import cbor, PasskeyError
+        for bad in (b"", b"\xff", b"\x5f", b"\x59\xff\xff", b"\x81" * 20 + b"\x00"):
+            with self.assertRaises(PasskeyError):
+                cbor(bad)
+
+
 if __name__ == "__main__":
     unittest.main()

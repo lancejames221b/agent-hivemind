@@ -6,9 +6,10 @@ Every page escapes every value: memory and room content is written by agents and
 """
 import base64, sys, datetime, hashlib, hmac, html, json, os, re, secrets, socket, time, urllib.parse
 
-from starlette.responses import HTMLResponse, RedirectResponse, Response
+from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
-from . import __version__
+from . import __version__, passkey
+from .passkey import PasskeyError
 from .rooms import Denied, Rooms, h
 from .server import SERVE_PEER, failed
 
@@ -27,6 +28,9 @@ create table if not exists console_login(code_hash text primary key, expires rea
 create table if not exists console_totp(id integer primary key check(id=1), secret text not null, last_step integer not null default 0,
                                         fails integer not null default 0, locked real not null default 0);
 create table if not exists console_recovery(code_hash text primary key, used real);
+create table if not exists console_passkey(cred_id text primary key, x text not null, y text not null, count integer not null default 0,
+                                           name text not null, created real not null, used real);
+create table if not exists console_challenge(challenge text primary key, kind text not null, expires real not null);
 create table if not exists console_session(sid_hash text primary key, csrf text not null, expires real not null);
 """
 HDRS = {"Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'; form-action 'self'; base-uri 'none'",
@@ -217,6 +221,8 @@ def sentence(ev, room, d, actor=None):
             "console_totp_set": "Authenticator-app sign-in was set up for the console.",
             "console_totp_off": "Authenticator-app sign-in was turned off for the console.",
             "console_recovery_new": "New sign-in recovery codes were made.",
+            "console_passkey_add": "A passkey was added for the console.",
+            "console_passkey_remove": "A passkey was removed from the console.",
             "token_add": f"A machine token was added for {n('machine')}" + (" (carried over from 2.x)." if n("imported") else "."),
             "token_revoke": f"The token for {n('machine')} was revoked.",
             "write": f"A memory was saved{w}.", "update": f"A memory was changed{w}.",
@@ -318,10 +324,53 @@ def confirm(s, action, back, text, button, **fields):
                    f'<a class="btn" href="{e(back)}">Cancel</a>') + "</section>")
 
 
-def mount(app, store, link, hosts, remote=False, tailscale_users=(), owner="Owner", tailscale_auto=False, tailscale_socket=False):
+PASSKEY_JS = r"""
+(() => {
+const b2u = b => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const u2b = s => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0));
+const say = t => { const m = document.getElementById('pk-msg'); if (m) m.textContent = t; };
+async function post(url, fields) {
+  const r = await fetch(url, {method: 'POST', credentials: 'same-origin', headers: {'Content-Type': 'application/x-www-form-urlencoded'}, body: new URLSearchParams(fields)});
+  const j = await r.json().catch(() => ({error: 'The server did not answer properly.'}));
+  if (!r.ok) throw new Error(j.error || 'That did not work.');
+  return j;
+}
+const login = document.querySelector('[data-passkey-login]');
+if (login) login.addEventListener('click', async () => {
+  try {
+    say('Waiting for your passkey...');
+    const o = await post('/console/login/passkey/begin', {});
+    const c = await navigator.credentials.get({publicKey: {challenge: u2b(o.challenge), rpId: o.rpId, userVerification: 'required', timeout: 60000,
+      allowCredentials: o.allow.map(id => ({type: 'public-key', id: u2b(id)}))}});
+    const j = await post('/console/login/passkey/finish', {data: JSON.stringify({id: b2u(c.rawId), clientDataJSON: b2u(c.response.clientDataJSON),
+      authenticatorData: b2u(c.response.authenticatorData), signature: b2u(c.response.signature)})});
+    location.href = j.to;
+  } catch (x) { say(x.message || 'Cancelled.'); }
+});
+const add = document.querySelector('[data-passkey-add]');
+if (add) add.addEventListener('click', async () => {
+  try {
+    say('Waiting for your device...');
+    const csrf = add.dataset.csrf;
+    const o = await post('/console/passkey/register-begin', {csrf});
+    const c = await navigator.credentials.create({publicKey: {challenge: u2b(o.challenge), rp: {id: o.rpId, name: 'HaiveMind'}, timeout: 60000,
+      user: {id: new TextEncoder().encode('owner'), name: 'owner', displayName: o.name}, pubKeyCredParams: [{type: 'public-key', alg: -7}],
+      excludeCredentials: o.exclude.map(id => ({type: 'public-key', id: u2b(id)})), attestation: 'none',
+      authenticatorSelection: {residentKey: 'preferred', userVerification: 'required'}}});
+    await post('/console/passkey/register-finish', {csrf, data: JSON.stringify({clientDataJSON: b2u(c.response.clientDataJSON),
+      attestationObject: b2u(c.response.attestationObject), name: (document.getElementById('pk-name') || {}).value || ''})});
+    location.reload();
+  } catch (x) { say(x.message || 'Cancelled.'); }
+});
+})();
+"""
+
+
+def mount(app, store, link, hosts, remote=False, tailscale_users=(), owner="Owner", tailscale_auto=False, tailscale_socket=False, origins=()):
     """Add /console routes to the fleet app. remote=False: loopback clients only, no proxied requests, except
     requests Tailscale Serve proxies from one of tailscale_users (its Tailscale-User-Login header; never Funnel)."""
     store.db.executescript(SCHEMA)
+    origins = tuple(o.rstrip("/") for o in origins)  # the public addresses passkeys and forms may come from, e.g. https://host:28900
     tailscale_auto = tailscale_auto and tailscale_socket  # no code needed only when the identity cannot be faked: socket mode
     rooms_url = os.environ.get("HAIVEMIND_ROOMS_URL", "http://127.0.0.1:8910").rstrip("/")
     opened = []
@@ -330,6 +379,10 @@ def mount(app, store, link, hosts, remote=False, tailscale_users=(), owner="Owne
         if not opened and (link.dir / "rooms.db").exists():
             opened.append(Rooms(link.dir))
         return opened[0] if opened else None
+
+    def same_origin(req):
+        o = req.headers.get("origin")
+        return not o or o == f"{scheme(req)}://{req.headers['host']}" or o in origins
 
     def host_ok(host):
         return any(host == p or (p.endswith(":*") and host.rpartition(":")[0] == p[:-2]) for p in hosts)
@@ -364,8 +417,7 @@ def mount(app, store, link, hosts, remote=False, tailscale_users=(), owner="Owne
                 return resp(layout("Signed out", "", signin_body(who), theme=theme_of(req)), 401)
             s, f = {"csrf": row["csrf"], "sid": sid, "owner": owner, "theme": theme_of(req), "path": req.url.path + (f"?{req.url.query}" if req.url.query else "")}, {}
             if req.method == "POST":
-                origin = req.headers.get("origin")
-                if origin and origin != f"{scheme(req)}://{req.headers['host']}":
+                if not same_origin(req):
                     return resp(layout("Refused", "", "<h1>Cross-origin form refused</h1>", s), 403)
                 if int(req.headers.get("content-length") or 0) > MAX_FORM:
                     return resp(layout("Refused", "", "<h1>Form too large</h1>", s), 413)
@@ -377,40 +429,138 @@ def mount(app, store, link, hosts, remote=False, tailscale_users=(), owner="Owne
 
     # ---------- login ----------
     def signin_body(note=""):
-        if store.db.execute("select 1 from console_totp").fetchone():
-            return ("<h1>Sign in</h1>" + (f"<p class=err>{e(note)}</p>" if note else "") +
-                    "<form method=post action=/console/login><p><label>6-digit code from your authenticator app, or a recovery code<br>"
-                    "<input name=code autocomplete=one-time-code maxlength=20 autofocus required></label></p>"
-                    "<p><button>Sign in</button></p></form>"
-                    "<p class=muted>No phone? Use one of the recovery codes you saved, or run <span class=mono>haivemind console</span> "
-                    "in a terminal on this machine for a one-time link.</p>")
-        return ("<h1>Signed out</h1>" + (f"<p class=err>{e(note)}</p>" if note else "") +
-                "<p>Run <span class=mono>haivemind console</span> in a terminal on this machine for a one-time login link.</p>"
-                "<p class=muted>Once you are in, Settings, Sign-in sets up an authenticator app so the next sign-in needs no terminal.</p>")
+        totp = store.db.execute("select 1 from console_totp").fetchone()
+        keys = origins and store.db.execute("select 1 from console_passkey").fetchone()
+        msg = f"<p class=err>{e(note)}</p>" if note else ""
+        if not totp and not keys:
+            return ("<h1>Signed out</h1>" + msg +
+                    "<p>Run <span class=mono>haivemind console</span> in a terminal on this machine for a one-time login link.</p>"
+                    "<p class=muted>Once you are in, Settings, Sign-in sets up a passkey or an authenticator app so the next sign-in needs no terminal.</p>")
+        out = "<h1>Sign in</h1>" + msg
+        if keys:
+            out += ("<p><button id=pk-login class=primary data-passkey-login>Sign in with a passkey</button></p><p id=pk-msg class=muted></p>"
+                    "<script src=/console/passkey.js></script>")
+        if totp:
+            out += ("<form method=post action=/console/login><p><label>6-digit code from your authenticator app, or a recovery code<br>"
+                    "<input name=code autocomplete=one-time-code maxlength=20 required></label></p><p><button>Sign in</button></p></form>")
+        return out + ("<p class=muted>Lost them all? Run <span class=mono>haivemind console</span> in a terminal on this machine "
+                      "for a one-time link.</p>")
 
-    def open_session(req):
+    def start_session():
         now = time.time()
         sid = secrets.token_urlsafe(32)
         store.db.execute("delete from console_session where expires<?", (now,))
         store.db.execute("insert into console_session values(?,?,?)", (h(sid), secrets.token_urlsafe(24), now + SESSION_HOURS * 3600))
-        r = RedirectResponse("/console", 303, headers=HDRS)
+        return sid
+
+    def attach(r, req, sid):
         r.set_cookie(COOKIE, sid, SESSION_HOURS * 3600, path="/console", httponly=True, samesite="strict",
                      secure=scheme(req) == "https")
         return r
 
+    def open_session(req):
+        return attach(RedirectResponse("/console", 303, headers=HDRS), req, start_session())
+
+    # ---------- passkeys (WebAuthn) ----------
+    def jerr(msg, code=400):
+        return JSONResponse({"error": msg}, code, headers=HDRS)
+
+    def pk_origin(req):
+        o = req.headers.get("origin", "").rstrip("/")
+        if o not in origins:
+            raise PasskeyError("Passkeys are not set up for this address. Add it to console_origins in config.toml.")
+        return o
+
+    def new_chal(kind):
+        now = time.time()
+        store.db.execute("delete from console_challenge where expires<?", (now,))
+        if store.db.execute("select count(*) from console_challenge").fetchone()[0] >= 100:
+            store.db.execute("delete from console_challenge where challenge in (select challenge from console_challenge order by expires limit 50)")
+        ch = passkey.new_challenge()
+        store.db.execute("insert into console_challenge values(?,?,?)", (ch, kind, now + 120))
+        return ch
+
+    def read_data(f, kind):
+        """Parse the browser's JSON, spend its challenge, check clientDataJSON. -> (data, rp_id, raw client data)."""
+        d = json.loads(f.get("data", ""))
+        ch = json.loads(passkey.unb64u(d["clientDataJSON"])).get("challenge", "")
+        if store.db.execute("delete from console_challenge where challenge=? and kind=? and expires>?", (ch, kind, time.time())).rowcount != 1:
+            raise PasskeyError("That took too long. Try again.")
+        _, rp, raw = passkey.client_data(d["clientDataJSON"], "webauthn." + ("get" if kind == "get" else "create"), ch, origins)
+        return d, rp, raw
+
+    async def pk_login_begin(req):
+        try:
+            o = pk_origin(req)
+        except PasskeyError as x:
+            return jerr(str(x))
+        ids = [r["cred_id"] for r in store.db.execute("select cred_id from console_passkey")]
+        if not ids:
+            return jerr("No passkey is set up.")
+        return JSONResponse({"challenge": new_chal("get"), "rpId": passkey.rp_id_of(o), "allow": ids}, headers=HDRS)
+
+    async def pk_login_finish(req):
+        try:
+            pk_origin(req)
+            if int(req.headers.get("content-length") or 0) > 16384:
+                raise PasskeyError("too large")
+            f = {k: str(v) for k, v in (await req.form()).items()}
+            d, rp, raw = read_data(f, "get")
+            row = store.db.execute("select * from console_passkey where cred_id=?", (str(d.get("id", "")),)).fetchone()
+            if not row:
+                raise PasskeyError("That passkey is not registered here.")
+            count = passkey.verify_assertion(passkey.unb64u(row["x"]), passkey.unb64u(row["y"]), rp, d["authenticatorData"], raw,
+                                             d["signature"], row["count"])
+            store.db.execute("update console_passkey set count=?, used=? where cred_id=?", (count, time.time(), row["cred_id"]))
+        except (PasskeyError, KeyError, ValueError, TypeError, AttributeError) as x:
+            if failed(req.scope):
+                return jerr("Too many attempts. Wait a minute, then try again.", 429)
+            store.audit("console_login_fail", None, ACTOR, method="passkey")
+            return jerr(str(x) if isinstance(x, PasskeyError) else "That did not work.", 403)
+        store.audit("console_login", None, ACTOR, method="passkey",
+                    **({"tailscale_user": req.headers["tailscale-user-login"]} if req.state.tailnet else {}))
+        return attach(JSONResponse({"to": "/console"}, headers=HDRS), req, start_session())
+
+    async def pk_reg_begin(req, s, f):
+        try:
+            o = pk_origin(req)
+        except PasskeyError as x:
+            return jerr(str(x))
+        ids = [r["cred_id"] for r in store.db.execute("select cred_id from console_passkey")]
+        return JSONResponse({"challenge": new_chal("create"), "rpId": passkey.rp_id_of(o), "name": owner, "exclude": ids}, headers=HDRS)
+
+    async def pk_reg_finish(req, s, f):
+        try:
+            pk_origin(req)
+            d, rp, _ = read_data(f, "create")
+            cred, x, y, count = passkey.read_registration(d["attestationObject"], rp)
+            cid = passkey.b64u(cred)
+            if store.db.execute("select 1 from console_passkey where cred_id=?", (cid,)).fetchone():
+                raise PasskeyError("That passkey is already added.")
+            name = re.sub(r"[^\w .@-]", "", str(d.get("name", "")))[:40].strip() or "Passkey"
+            store.db.execute("insert into console_passkey values(?,?,?,?,?,?,null)", (cid, passkey.b64u(x), passkey.b64u(y), count, name, time.time()))
+        except (PasskeyError, KeyError, ValueError, TypeError, AttributeError) as x:
+            return jerr(str(x) if isinstance(x, PasskeyError) else "That did not work.", 400)
+        store.audit("console_passkey_add", None, ACTOR)
+        return JSONResponse({"ok": True}, headers=HDRS)
+
+    async def passkey_js(req):
+        return Response(PASSKEY_JS, media_type="text/javascript", headers=HDRS)
+
     async def signin(req):
-        """The sign-in page and its code form. Only answers when an authenticator secret was set up at a terminal."""
-        if not store.db.execute("select 1 from console_totp").fetchone():
+        """The sign-in page and its code form. Only answers when an authenticator or a passkey was set up."""
+        if not store.db.execute("select 1 from console_totp").fetchone() and not (origins and store.db.execute("select 1 from console_passkey").fetchone()):
             return resp(layout("Signed out", "", signin_body(), theme=theme_of(req)), 401)
         if req.method == "GET":
             return resp(layout("Sign in", "", signin_body(), theme=theme_of(req)), 200)
-        origin = req.headers.get("origin")
-        if origin and origin != f"{scheme(req)}://{req.headers['host']}":
+        if not same_origin(req):
             return resp(layout("Refused", "", "<h1>Cross-origin form refused</h1>", theme=theme_of(req)), 403)
         if int(req.headers.get("content-length") or 0) > 1024:
             return resp(layout("Refused", "", "<h1>Form too large</h1>", theme=theme_of(req)), 413)
         code = str((await req.form()).get("code", ""))[:16]
         verdict = totp_check(store, code)
+        if verdict == "off":
+            return resp(layout("Signed out", "", signin_body(), theme=theme_of(req)), 401)
         if verdict == "ok":
             store.audit("console_login", None, ACTOR, method="totp",
                         **({"tailscale_user": req.headers["tailscale-user-login"]} if req.state.tailnet else {}))
@@ -673,6 +823,19 @@ def mount(app, store, link, hosts, remote=False, tailscale_users=(), owner="Owne
         return resp(layout("Audit", "Audit", body, s))
 
     # ---------- Settings ----------
+    def passkey_card(s):
+        rows = store.db.execute("select cred_id, name, created, used from console_passkey order by created").fetchall()
+        if not origins:
+            return ('<section class="card pad stack"><p class="muted">Passkeys (a touch, Face ID or a security key) need the console\'s web address '
+                    'in <span class="mono">console_origins</span> in config.toml, for example <span class="mono">["https://your-host.ts.net"]</span>. '
+                    'Then restart.</p></section>')
+        t = table(("Passkey", "Added", "Last used", ""), [(f"<tr><td>{e(r['name'])}</td><td>{when(r['created'])}</td><td>{when(r['used'])}</td><td class=\"act\">"
+                  + form(s, "/console/settings/passkey-remove", hidden(id=r["cred_id"]) + "<button class=danger>Remove</button>", "inline") + "</td></tr>")
+                  for r in rows], "No passkeys yet.") if rows else ""
+        return (f'<section class="card pad stack">{t}<p><label>Name <input id="pk-name" maxlength="40" placeholder="Lance\'s phone"></label> '
+                f'<button class="primary" data-passkey-add data-csrf="{e(s["csrf"])}">Add a passkey on this device</button></p><p id="pk-msg" class="muted"></p>'
+                '<script src="/console/passkey.js"></script></section>')
+
     def signin_card(s):
         on = store.db.execute("select 1 from console_totp").fetchone()
         left = store.db.execute("select count(*) from console_recovery where used is null").fetchone()[0]
@@ -697,7 +860,7 @@ def mount(app, store, link, hosts, remote=False, tailscale_users=(), owner="Owne
         body = f"""<h1>Settings</h1>{msg}{once}<h2>Machine tokens</h2><p class="muted">Each machine that runs an agent has its own token. It is how that machine proves it may use this HaiveMind.
 Tokens named <span class="mono">legacy-*</span> were carried over when this fleet was upgraded from 2.x. They work like any other; revoke one once nothing uses it.</p>
 <section class="card">{table(("Machine", "Created", "Last used", "From", ""), token_rows(s), "No tokens.")}{add}</section>
-<h2>Sign-in</h2>{signin_card(s)}
+<h2>Sign-in</h2>{signin_card(s)}<h3>Passkeys</h3>{passkey_card(s)}
 <h2>This install</h2><section class="card pad"><dl class="facts"><dt>Version</dt><dd>{e(__version__)}</dd><dt>This machine</dt><dd>{e(socket.gethostname())}</dd>
 <dt>Back up</dt><dd>Stop both servers, copy both data folders (listed under Advanced), or run <span class="mono">haivemind export backup.jsonl</span> for the memories.</dd></dl>
 <details><summary>Advanced: where the data lives</summary><dl class="facts"><dt>Fleet data</dt><dd class="mono">{e(str(store.dir))}</dd>
@@ -748,6 +911,13 @@ Tokens named <span class="mono">legacy-*</span> were carried over when this flee
                     return resp(layout("Turn off", "Settings", confirm(s, "/console/settings/totp-off", "/console/settings",
                                        "Turn off authenticator sign-in. You will need the terminal link to sign in again.", "Turn off"), s))
                 return await settings(req, s, f, flash("Authenticator sign-in is off." if totp_off(store) else "It was not on."))
+            if act == "passkey-remove":
+                if f.get("sure") != "yes":
+                    return resp(layout("Remove", "Settings", confirm(s, "/console/settings/passkey-remove", "/console/settings",
+                                       "Remove this passkey. It can no longer sign in.", "Remove", id=f.get("id", "")), s))
+                n = store.db.execute("delete from console_passkey where cred_id=?", (f.get("id", ""),)).rowcount
+                store.audit("console_passkey_remove", None, ACTOR) if n else None
+                return await settings(req, s, f, flash("Passkey removed." if n else "No such passkey."))
             if act == "token-revoke":
                 if f.get("sure") != "yes":
                     return resp(layout("Revoke", "Settings", confirm(s, "/console/settings/token-revoke", "/console/settings", f"Revoke the token for {machine}. "
@@ -784,12 +954,16 @@ memory content, only who, what and how many.</p></section>"""
                               ("/console/memories/{mid}/delete", mem_delete, ["POST"]), ("/console/rooms", rooms_page, ["GET"]),
                               ("/console/rooms/{room}", room, ["GET"]), ("/console/rooms/{room}/{act}", room_post, ["POST"]),
                               ("/console/audit", audit, ["GET"]), ("/console/help", help_page, ["GET"]), ("/console/settings", settings, ["GET"]),
-                              ("/console/settings/{act}", settings_post, ["POST"]), ("/console/logout", logout, ["POST"]),
+                              ("/console/settings/{act}", settings_post, ["POST"]),
+                              ("/console/passkey/register-begin", pk_reg_begin, ["POST"]), ("/console/passkey/register-finish", pk_reg_finish, ["POST"]), ("/console/logout", logout, ["POST"]),
                               ("/console/theme", set_theme, ["POST"])):
         app.add_route(path, guard(fn), methods=methods)
         if "GET" not in methods:  # someone opened a form address: a console page, not a bare 405
             app.add_route(path, guard(form_only), methods=["GET"])
     app.add_route("/console/login", guard(signin, False), methods=["GET", "POST"])
+    app.add_route("/console/login/passkey/begin", guard(pk_login_begin, False), methods=["POST"])
+    app.add_route("/console/login/passkey/finish", guard(pk_login_finish, False), methods=["POST"])
+    app.add_route("/console/passkey.js", guard(passkey_js, False), methods=["GET"])
     app.add_route("/console/login/{code}", guard(login, False), methods=["GET"])
     app.add_route("/console/style.css", guard(css, False), methods=["GET"])
     app.add_route("/console/favicon.svg", guard(favicon, False), methods=["GET"])
