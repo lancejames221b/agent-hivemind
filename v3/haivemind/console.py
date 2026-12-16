@@ -4,7 +4,7 @@ Rooms run in their own process; the console opens the rooms data dir directly, t
 Login is a one-time link from `haivemind console` (another process), so codes and sessions live in fleet.db, hashed.
 Every page escapes every value: memory and room content is written by agents and other people.
 """
-import base64, datetime, hashlib, hmac, html, json, os, re, secrets, socket, time, urllib.parse
+import base64, sys, datetime, hashlib, hmac, html, json, os, re, secrets, socket, time, urllib.parse
 
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
@@ -346,7 +346,9 @@ def mount(app, store, link, hosts, remote=False, tailscale_users=(), owner="Owne
             local = local or peer in ("127.0.0.1", "::1")
             if not remote and not req.state.tailnet and (not local or proxied):
                 return resp(layout("Refused", "", "<h1>The console answers loopback clients only</h1>", theme=theme_of(req)), 403)
-            if not host_ok(req.headers.get("host", "")):
+            # Serve sends Host: localhost over a unix socket, with no port; that is accepted only from the Serve peer itself
+            if not (host_ok(req.headers.get("host", "")) or (peer == SERVE_PEER and req.headers.get("host") == "localhost")):
+                print(f"console refused Host header {req.headers.get('host', '')[:80]!r}; allowed_hosts decides which are accepted", file=sys.stderr, flush=True)
                 return resp(layout("Refused", "", "<h1>Unknown Host header</h1>", theme=theme_of(req)), 403)
             if not auth:
                 return await fn(req)

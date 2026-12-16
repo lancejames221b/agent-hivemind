@@ -366,6 +366,11 @@ class AuthenticatorSignIn(unittest.TestCase):
         self.assertEqual(client("unix-other").get("/console", headers=me).status_code, 403)  # a non-root local connection to the socket
         # the old hole: a local program on the loopback port forging the header
         self.assertEqual(client().get("/console", headers=me).status_code, 403)
+        lh = dict(me, host="localhost")  # what Serve sends over the socket
+        self.assertEqual(serve().get("/console", headers=lh).status_code, 303)
+        self.assertEqual(client().get("/console", headers=dict(lh, **{"tailscale-user-login": "x"})).status_code, 403)  # bare localhost not accepted from TCP
+        self.assertEqual(client().get("/console", headers={"host": "localhost"}).status_code, 403)
+        self.assertEqual(serve().get("/console", headers=dict(me, host="evil.example")).status_code, 403)
         self.assertEqual(client().get("/console", headers={"host": "127.0.0.1:8900"}).status_code, 401)  # plain loopback still reaches the sign-in page
         self.assertEqual(client("100.64.0.9").get("/console", headers=me).status_code, 403)
 
