@@ -9,11 +9,26 @@ import base64, sys, datetime, hashlib, hmac, html, json, os, re, secrets, socket
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
 from . import __version__, passkey
+from . import sign as devsign
 from .passkey import PasskeyError
 from .rooms import Denied, Rooms, h
 from .server import SERVE_PEER, failed
 
 ACTOR = "console"
+_console_key = []  # lazy singleton cache: [] = not checked yet, [None] = checked, no key on file, [key] = loaded
+
+
+def _console_signing_key():
+    """The console runs on the same machine as the fleet server, so -- unlike a remote MCP client --
+    it's fine for it to hold its own local device key the same way a CLI script would. Until a key
+    for machine "console" exists at devsign.DEFAULT_KEY_DIR (none is generated automatically: there
+    is no CLI surface for that yet), edits made here just stay unsigned, same as before this feature."""
+    if not _console_key:
+        try:
+            _console_key.append(devsign.load_device_private_key(ACTOR))
+        except FileNotFoundError:
+            _console_key.append(None)
+    return _console_key[0]
 COOKIE = "hvm_console"
 THEME = "hvm_theme"  # light | dark; absent = follow the system
 SESSION_HOURS = 12
@@ -703,7 +718,7 @@ def mount(app, store, link, hosts, remote=False, tailscale_users=(), owner="Owne
         mid = req.path_params["mid"]
         content, cat = f.get("content", "").replace("\r\n", "\n"), f.get("category", "").strip() or "global"
         tags = [t.strip() for t in f.get("tags", "").split(",") if t.strip()]
-        store.update(mid, content, tags, None, cat, None, ACTOR)
+        store.update(mid, content, tags, None, cat, None, ACTOR, sign_with=_console_signing_key())
         back = store.get(mid)
         ok = bool(back) and (back["content"], back["category"], back["tags"]) == (content, cat, tags)
         return await memory(req, s, f, flash("Saved. Read back from fleet.db: matches what you sent." if ok else
