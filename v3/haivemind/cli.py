@@ -159,6 +159,15 @@ def main(argv=None, prog="haivemind"):
     t.add_parser("list")
     for a in ("add", "revoke"):
         t.add_parser(a).add_argument("machine")
+    k = sub.add_parser("key", help="device signing keys: this machine's own Ed25519 key, and the fleet's public-key registry")\
+        .add_subparsers(dest="act", required=True)
+    kg = k.add_parser("generate", help="create THIS machine's own signing key (run on the device itself; the private half never leaves it)")
+    kg.add_argument("--machine", default=socket.gethostname().split(".")[0])
+    kg.add_argument("--force", action="store_true", help="rotate: replace an existing key for this machine")
+    k.add_parser("list")
+    kr = k.add_parser("register", help="add a device's public key to the fleet registry (run on the fleet server, by a person)")
+    kr.add_argument("machine"); kr.add_argument("pubkey")
+    k.add_parser("revoke").add_argument("machine")
     cn = sub.add_parser("connect", help="mint a token for a machine, print its MCP client config, install the agent skill")
     cn.add_argument("client", choices=["claude", "hermes", "omp", "codex", "json"]); cn.add_argument("machine")
     cn.add_argument("--no-skill", action="store_true", help="do not install the HaiveMind skill for this agent")
@@ -166,6 +175,9 @@ def main(argv=None, prog="haivemind"):
     sub.add_parser("doctor"); sub.add_parser("status"); sub.add_parser("reindex")
     sub.add_parser("export").add_argument("file", nargs="?", default="-")
     sub.add_parser("import").add_argument("file")
+    sub.add_parser("export-keys", help="device signing keys (public halves only) for moving to a new data dir")\
+        .add_argument("file", nargs="?", default="-")
+    sub.add_parser("import-keys").add_argument("file")
     mg = sub.add_parser("migrate", help="one-shot import of a 2.x Chroma store (a cold copy of data/chroma) into a fresh data dir")
     mg.add_argument("--from-chroma", required=True); mg.add_argument("--tokens-from", help="2.x config.json: import its tokens as hashes")
     mg.add_argument("--skip-token", action="append", default=[], help="2.x token name not to import (repeatable)")
@@ -232,6 +244,30 @@ def main(argv=None, prog="haivemind"):
                 person(); print(f"Token for {a.machine}, shown once:\n{S.token_add(a.machine)}")
             else:
                 person(); print(f"revoked {S.token_revoke(a.machine)} token(s) for {a.machine}")
+        elif a.cmd == "key":
+            from . import sign
+            if a.act == "generate":
+                try:
+                    path, pub = sign.generate_device_key(a.machine, force=a.force)
+                except FileExistsError as e:
+                    sys.exit(f"{e}")
+                print(f"Signing key for {a.machine} saved to {path} (0600; never copy this file off the device).")
+                print(f"Public key:  {pub}")
+                print(f"Fingerprint: {sign.fingerprint(pub)}")
+                print(f"\nRegister it on the fleet server:\n  haivemind key register {a.machine} {pub}")
+            elif a.act == "list":
+                for x in store(cfg).device_keys():
+                    status = f"revoked {when(x['revoked'])}" if x["revoked"] else "active"
+                    print(f"{x['machine']:20} {sign.fingerprint(x['pubkey']):18} added {when(x['added'])} by {x['added_by'] or '?'}  {status}")
+            elif a.act == "register":
+                person()
+                try:
+                    store(cfg).device_key_add(a.machine, a.pubkey, actor="person")
+                except ValueError as e:
+                    sys.exit(f"{e}")
+                print(f"registered {a.machine}'s signing key (fingerprint {sign.fingerprint(a.pubkey)})")
+            else:
+                person(); print(f"revoked {store(cfg).device_key_revoke(a.machine, actor='person')} key(s) for {a.machine}")
         elif a.cmd == "connect":
             person()
             if not a.no_skill:  # before the token, so a refusal leaves no orphan token behind
@@ -265,6 +301,13 @@ def main(argv=None, prog="haivemind"):
         elif a.cmd == "import":
             with open(a.file) as f:
                 print(f"imported {store(cfg).import_(f)} memories")
+        elif a.cmd == "export-keys":
+            out = sys.stdout if a.file == "-" else open(a.file, "x", opener=lambda f, fl: os.open(f, fl, 0o600))
+            n = store(cfg).export_device_keys(out)
+            print(f"exported {n} device public keys (no private key material; still worth keeping access to this restricted)", file=sys.stderr)
+        elif a.cmd == "import-keys":
+            with open(a.file) as f:
+                print(f"imported {store(cfg).import_device_keys(f)} device public keys")
         elif a.cmd == "migrate":
             if a.tokens_from:
                 person()  # importing tokens grants access

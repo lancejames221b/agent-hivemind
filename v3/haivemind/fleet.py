@@ -15,6 +15,7 @@ from starlette.responses import JSONResponse
 from . import __version__, console
 from .rooms import Audited, h
 from .server import Auth, rpc
+from . import sign as devsign
 
 # ponytail: chromadb drags in ~60 packages (onnxruntime, grpc, a k8s client), so vectors are the optional
 # [vectors] extra. Without it search is FTS5 only; with it, FTS5 + vectors merged by reciprocal rank.
@@ -39,6 +40,8 @@ create table if not exists tokens(machine text primary key, token_hash text uniq
   last_used real, last_src text);
 create table if not exists audit(seq integer primary key autoincrement, ts real not null, room text, actor text,
   event text not null, detail text not null, prev text not null, hash text not null);
+create table if not exists device_keys(machine text primary key, pubkey text not null, added real not null,
+  added_by text, revoked real);
 """
 
 
@@ -88,6 +91,42 @@ class Store(Audited):
         self.db.execute("update tokens set last_used=?, last_src=? where machine=?", (time.time(), src, r["machine"]))
         return {"machine": r["machine"]}
 
+    # ---------- device keys: one Ed25519 pubkey per machine, private half never leaves the device ----------
+    def device_key_add(self, machine, pubkey_b64, actor="person"):
+        if not re.fullmatch(r"[A-Za-z0-9][\w.-]{0,63}", machine or ""):
+            raise ValueError("machine name: letters, digits, dot, dash, underscore")
+        if self.db.execute("select 1 from device_keys where machine=? and revoked is null", (machine,)).fetchone():
+            raise ValueError(f"{machine} already has an active key; revoke it first")
+        self.db.execute(
+            "insert into device_keys(machine,pubkey,added,added_by,revoked) values(?,?,?,?,null) "
+            "on conflict(machine) do update set pubkey=excluded.pubkey, added=excluded.added, added_by=excluded.added_by, revoked=null",
+            (machine, pubkey_b64, time.time(), actor),
+        )
+        self.audit("device_key_add", None, actor, machine=machine)
+
+    def device_key_revoke(self, machine, actor="person"):
+        n = self.db.execute("update device_keys set revoked=? where machine=? and revoked is null", (time.time(), machine)).rowcount
+        self.audit("device_key_revoke", None, actor, machine=machine, revoked=n)
+        return n
+
+    def device_keys(self):
+        return [dict(r) for r in self.db.execute("select machine,pubkey,added,added_by,revoked from device_keys order by added")]
+
+    def _signature_status(self, row, meta):
+        sig = meta.get("sig") if isinstance(meta, dict) else None
+        if not sig:
+            return "unsigned", None
+        device = meta.get("device") or row["machine"]
+        signed_at = meta.get("signed_at", row["created"])
+        key = self.db.execute("select pubkey,revoked from device_keys where machine=?", (device,)).fetchone()
+        if not key:
+            return "unverified (no key on file for device)", device
+        if key["revoked"]:
+            return "unverified (key revoked)", device
+        ok = devsign.verify_memory(key["pubkey"], row["id"], row["category"], json.loads(row["tags"]),
+                                    row["content"], device, signed_at, sig)
+        return ("verified" if ok else "bad-signature"), device
+
     # ---------- memories ----------
     def _index(self, mid, content, tags, category):
         self.db.execute("delete from mem_fts where id=?", (mid,))
@@ -106,36 +145,78 @@ class Store(Audited):
             except Exception as e:
                 print(f"vector index delete failed for {mid}: {e}", file=sys.stderr)
 
-    def add(self, content, category="global", tags=None, machine=None):
+    def _verify_remote_signature(self, mid, category, tags, content, machine, remote_signature):
+        """Verifies a signature a client already computed with its own private key -- the server
+        never holds or needs that key. device is fixed to the caller's authenticated machine, not
+        whatever the client claims, so a token can't sign as a different device even if it tried."""
+        sig, signed_at = remote_signature.get("sig"), remote_signature.get("signed_at")
+        if not sig or signed_at is None:
+            raise ValueError("remote_signature needs both sig and signed_at")
+        key = self.db.execute("select pubkey,revoked from device_keys where machine=?", (machine,)).fetchone()
+        if not key or key["revoked"]:
+            raise ValueError(f"no active signing key on file for device {machine}; register one first")
+        if not devsign.verify_memory(key["pubkey"], mid, category, tags, content, machine, signed_at, sig):
+            raise ValueError("signature does not verify against the registered key for this device; nothing stored")
+        return {"sig": sig, "alg": devsign.ALG, "device": machine, "signed_at": signed_at}
+
+    def add(self, content, category="global", tags=None, machine=None, sign_with=None, mid=None, remote_signature=None):
         if not content or not content.strip() or len(content.encode()) > MAX_BYTES:
             raise ValueError(f"content must be 1 to {MAX_BYTES} bytes")
-        mid, now, tags, category = uuid.uuid4().hex, time.time(), [str(t) for t in tags or []], category or "global"
+        if sign_with is not None and remote_signature is not None:
+            raise ValueError("pass sign_with (local key) or remote_signature (client already signed), not both")
+        if mid is not None and not re.fullmatch(r"[0-9a-f]{32}", mid):
+            raise ValueError("mid must be a uuid4 hex string")
+        mid, now, tags, category = mid or uuid.uuid4().hex, time.time(), [str(t) for t in tags or []], category or "global"
+        if sign_with is not None:
+            sig = devsign.sign_memory(sign_with, mid, category, tags, content, machine, now)
+            meta = json.dumps({"sig": sig, "alg": devsign.ALG, "device": machine, "signed_at": now})
+        elif remote_signature is not None:
+            meta = json.dumps(self._verify_remote_signature(mid, category, tags, content, machine, remote_signature))
+        else:
+            meta = "{}"
         self.db.execute("insert into memories values(?,?,?,?,?,?,?,?,null,null)",
-                        (mid, category, json.dumps(tags), content, machine, "{}", now, now))
+                        (mid, category, json.dumps(tags), content, machine, meta, now, now))
         self._index(mid, content, tags, category)
         self.audit("write", None, machine, memory=mid, bytes=len(content))
         return mid
 
     def _mem(self, r):
+        meta = json.loads(r["meta"])
+        status, device = self._signature_status(r, meta)
         return {"id": r["id"], "content": r["content"], "category": r["category"], "tags": json.loads(r["tags"]),
-                "machine": r["machine"], "metadata": json.loads(r["meta"]), "created_at": iso(r["created"]),
-                "updated_at": iso(r["updated"])}
+                "machine": r["machine"], "metadata": meta, "created_at": iso(r["created"]),
+                "updated_at": iso(r["updated"]), "device": device or r["machine"], "signature_status": status}
 
     def get(self, mid):
         r = self.db.execute("select * from memories where id=? and deleted is null", (mid,)).fetchone()
         return self._mem(r) if r else None
 
-    def update(self, mid, content=None, tags=None, context=None, category=None, metadata=None, machine=None):
-        """No history kept in metadata, so the second update works like the first (defect D1)."""
+    def update(self, mid, content=None, tags=None, context=None, category=None, metadata=None, machine=None,
+               sign_with=None, remote_signature=None):
+        """No history kept in metadata, so the second update works like the first (defect D1).
+        A re-sign (sign_with or remote_signature given) is the exception: the prior signature moves
+        into meta["history"] instead of being dropped, so a reader can still see who signed earlier versions."""
+        if sign_with is not None and remote_signature is not None:
+            raise ValueError("pass sign_with (local key) or remote_signature (client already signed), not both")
         r = self.db.execute("select * from memories where id=? and deleted is null", (mid,)).fetchone()
         if not r or (content is not None and (not content.strip() or len(content.encode()) > MAX_BYTES)):
             return False
         c = r["content"] if content is None else content
         t = json.loads(r["tags"]) if tags is None else [str(x) for x in tags]
         cat = category or r["category"]
+        now = time.time()
         meta = json.loads(r["meta"]) | dict(metadata or {}) | ({"context": context} if context is not None else {})
+        if sign_with is not None or remote_signature is not None:
+            prior = {k: meta[k] for k in ("sig", "alg", "device", "signed_at") if k in meta}
+            if prior:
+                meta.setdefault("history", []).append(prior)
+            if sign_with is not None:
+                sig = devsign.sign_memory(sign_with, mid, cat, t, c, machine, now)
+                meta = meta | {"sig": sig, "alg": devsign.ALG, "device": machine, "signed_at": now}
+            else:
+                meta = meta | self._verify_remote_signature(mid, cat, t, c, machine, remote_signature)
         self.db.execute("update memories set content=?, tags=?, category=?, meta=?, updated=? where id=?",
-                        (c, json.dumps(t), cat, json.dumps(meta), time.time(), mid))
+                        (c, json.dumps(t), cat, json.dumps(meta), now, mid))
         self._index(mid, c, t, cat)
         self.audit("update", None, machine, memory=mid)
         return True
@@ -222,6 +303,24 @@ class Store(Audited):
         n = 0
         for r in self.db.execute("select * from memories order by created"):
             out.write(json.dumps(dict(r)) + "\n"); n += 1
+        return n
+
+    def export_device_keys(self, out):
+        """Public keys and their revoke history only -- there is never a private key to export."""
+        n = 0
+        for r in self.db.execute("select * from device_keys order by added"):
+            out.write(json.dumps(dict(r)) + "\n"); n += 1
+        return n
+
+    def import_device_keys(self, lines):
+        cols = ("machine", "pubkey", "added", "added_by", "revoked")
+        n = 0
+        for line in lines:
+            if line.strip():
+                d = json.loads(line)
+                self.db.execute(f"insert or replace into device_keys({','.join(cols)}) values({','.join('?' * len(cols))})",
+                                [d.get(c) for c in cols]); n += 1
+        self.audit("import_device_keys", None, "person", rows=n)
         return n
 
     def import_(self, lines):
@@ -343,10 +442,16 @@ def app(store, link, allowed_hosts, console_remote=False, console_tailscale_user
         return items
 
     @mcp.tool()
-    def store_memory(ctx: Context, content: str, category: str = "global", tags: list[str] | None = None) -> str:
-        """Store a memory in your private fleet store. Any category string is kept as given."""
+    def store_memory(ctx: Context, content: str, category: str = "global", tags: list[str] | None = None,
+                     mid: str | None = None, sig: str | None = None, signed_at: float | None = None) -> str:
+        """Store a memory in your private fleet store. Any category string is kept as given.
+        To sign: generate mid yourself (uuid4 hex), sign it locally with your device's key
+        (haivemind.sign.sign_memory), and pass mid, sig, signed_at -- your private key never
+        travels here; the server only checks the signature against your device's registered
+        public key. Leave all three out to store it unsigned, as before."""
+        remote_signature = {"sig": sig, "signed_at": signed_at} if sig or signed_at is not None else None
         try:
-            return f"Memory stored with ID: {store.add(content, category, tags, me(ctx))}"
+            return f"Memory stored with ID: {store.add(content, category, tags, me(ctx), mid=mid, remote_signature=remote_signature)}"
         except ValueError as e:
             return f"Error storing memory: {e}"
 
@@ -373,9 +478,18 @@ def app(store, link, allowed_hosts, console_remote=False, console_tailscale_user
 
     @mcp.tool()
     def update_memory(ctx: Context, memory_id: str, content: str | None = None, tags: list[str] | None = None,
-                      context: str | None = None, category: str | None = None, metadata: dict | None = None) -> str:
-        """Update a memory's content and/or tags, category, metadata."""
-        ok = store.update(memory_id, content, tags, context, category, metadata, me(ctx))
+                      context: str | None = None, category: str | None = None, metadata: dict | None = None,
+                      sig: str | None = None, signed_at: float | None = None) -> str:
+        """Update a memory's content and/or tags, category, metadata.
+        If the memory is signed, editing it without sig/signed_at leaves it reading as bad-signature
+        (the old signature no longer matches the new content). To keep it verified, sign the new
+        content locally with your device's key the same way as store_memory and pass sig, signed_at;
+        the prior signer stays visible in the memory's history."""
+        remote_signature = {"sig": sig, "signed_at": signed_at} if sig or signed_at is not None else None
+        try:
+            ok = store.update(memory_id, content, tags, context, category, metadata, me(ctx), remote_signature=remote_signature)
+        except ValueError as e:
+            return f"Error updating memory: {e}"
         return f"Memory {memory_id} updated successfully" if ok else f"Failed to update memory {memory_id}"
 
     @mcp.tool()
