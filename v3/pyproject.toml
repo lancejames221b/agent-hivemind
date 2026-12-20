@@ -27,4 +27,4 @@ haivemind = "haivemind.cli:main"
 haivemind-rooms = "haivemind.cli:rooms_main"
 
 [tool.hatch.build.targets.sdist]
-include = ["haivemind", "test_*.py", "README.md", "LICENSE", "CHANGELOG.md", "SECURITY.md", "docs", "contrib"]
+include = ["haivemind", "test_*.py", "install.sh", "README.md", "LICENSE", "CHANGELOG.md", "SECURITY.md", "docs", "contrib"]

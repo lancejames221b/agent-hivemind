@@ -20,7 +20,35 @@ allowed_hosts = ["box.example.ts.net", "box.example.ts.net:*"]
 
 Restart the server after you change the file.
 
-## Connect a client
+## Pair the new machine
+
+On the new machine, from a HaiveMind checkout (this installs it, then pairs):
+
+```sh
+sh install.sh https://box.example.ts.net
+```
+
+If HaiveMind is already installed there:
+
+```sh
+haivemind join https://box.example.ts.net
+```
+
+You should see the machine's name, its key fingerprint and a pairing code. The signing key was made on that machine and stays there. Use `--machine laptop` for a name other than the host name.
+
+Approve it once, within 10 minutes. Either on the server, at a terminal:
+
+```sh
+haivemind approve ABCD-EFGH
+```
+
+or on the console's Home page: type the code and touch your passkey. Both show the name and the fingerprint. **Approve only if both match what the new machine shows**: it gets full access to your memories. `haivemind deny ABCD-EFGH` turns it away; `haivemind approve` with no code lists who is waiting.
+
+The new machine then finishes by itself. Its token is saved in `~/.config/haivemind/client.json` (mode 600) and is never shown. `join` offers to connect the agents it finds (`--agent hermes` connects one without asking). For Hermes it also sets `device_machine`, so its HaiveMind memory plugin signs what it stores. Claude Code reads the token through `haivemind credential`. Agents that call `store_memory` themselves are connected, but do not sign.
+
+If `approve` says the name already has a token, that machine was added earlier. Revoke the old token first if it really is the same machine, or join under another name. `pairing = false` in `config.toml` turns pairing off.
+
+## Connect a client by hand
 
 Run one of these on the server for each machine. Replace `laptop` with a name you will recognise.
 
