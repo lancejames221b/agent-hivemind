@@ -85,6 +85,15 @@ def canonical_payload(mid, category, tags, content, machine, created):
     return json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
 
+def pair_payload(action, /, **fields):
+    """What a machine signs while it joins (see pair.py). The prefix keeps it from ever reading as a signed memory."""
+    return b"haivemind-pair-v1\n" + json.dumps({"action": action, **fields}, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+
+
+def sign_pair(priv, action, /, **fields):
+    return base64.b64encode(priv.sign(pair_payload(action, **fields))).decode()
+
+
 def sign_memory(priv, mid, category, tags, content, machine, created):
     sig = priv.sign(canonical_payload(mid, category, tags, content, machine, created))
     return base64.b64encode(sig).decode()

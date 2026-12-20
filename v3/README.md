@@ -28,7 +28,16 @@ Hybrid search (keywords plus vectors) needs the optional extra: `pipx install 'h
 
 ## Connect an agent
 
-`init` prints a ready Claude Code command for the first machine. To add another machine, mint a token for it:
+`init` prints a ready Claude Code command for the first machine. On every other machine, pair it:
+
+```sh
+haivemind join https://box.example.ts.net   # on the new machine: makes its signing key, shows a pairing code, waits
+haivemind approve ABCD-EFGH                 # on the server, or with your passkey on the console's Home page
+```
+
+The token goes straight to the new machine and is never shown. From a checkout, `sh install.sh https://box.example.ts.net` installs HaiveMind and then runs `join`. Details: [Add another machine](https://github.com/lancejames221b/haivemind/blob/main/docs/add-a-machine.md).
+
+To do it by hand instead, mint a token and paste it yourself:
 
 ```sh
 haivemind connect claude laptop   # claude mcp add --transport http haivemind ... --header "Authorization: Bearer hvm_f_..."
@@ -72,6 +81,7 @@ Set `owner = "Your name"` in `config.toml` to show your name in the header; rest
 ## Security model
 
 - **Tokens.** Each machine gets its own token (`hvm_f_`). Each room member gets a token for one room (`hvm_r_`). Only SHA-256 hashes are stored, and a token is shown once. A room token gets 401 on the fleet endpoint. After 10 failed attempts in a minute from one address, further failures from it get 429 and are not logged; a valid token keeps working. Each room guest is limited to 120 requests a minute.
+- **Pairing.** `/pair/request` and `/pair/collect` need no token, so anyone who can reach the server can ask to join; nothing happens until you approve. Every request is signed by the new machine's own key, for this server's name. A code works once, for 10 minutes; requests, waiting machines and wrong codes are capped; browsers and Tailscale Funnel are refused. Only the key that was approved can collect the token. A name that already has a token, or another or revoked key, is never replaced. The console needs a fresh passkey touch per machine, not just a session. `pairing = false` in `config.toml` turns it off.
 - **No MCP tool can grant access.** Create, invite, approve, renew and revoke exist only in the CLI and the owner console, and the CLI refuses to run them without a terminal. That stops an agent that reaches HaiveMind over MCP. It does not stop an agent that has a shell as your OS user: it can open a pseudo-terminal or the database files. If your agents run shell commands as you, read the dedicated-account layout in SECURITY.md. An invite link works once and stays inert until you confirm the check code with the real person.
 - **Two processes, two data dirs.** The rooms process has no code path to fleet data. Share and handoff copy content, category and tags. Machine and metadata stay in the fleet.
 - **Room content is untrusted.** Every room response is labelled. If your side read someone else's room content in the last 30 minutes, its writes into that room wait for you.
@@ -99,6 +109,7 @@ python -m unittest -v test_rooms     # run each file on its own: FastMCP serves 
 python -m unittest -v test_fleet
 python -m unittest -v test_skills
 python -m unittest -v test_console
+python -m unittest -v test_join
 python -m unittest -v test_migrate   # needs the [vectors] extra
 ```
 

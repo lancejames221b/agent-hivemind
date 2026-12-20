@@ -4,11 +4,11 @@ Rooms run in their own process; the console opens the rooms data dir directly, t
 Login is a one-time link from `haivemind console` (another process), so codes and sessions live in fleet.db, hashed.
 Every page escapes every value: memory and room content is written by agents and other people.
 """
-import base64, sys, datetime, hashlib, hmac, html, json, os, re, secrets, socket, time, urllib.parse
+import base64, contextlib, sys, datetime, hashlib, hmac, html, json, os, re, secrets, socket, time, urllib.parse
 
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
-from . import __version__, passkey
+from . import __version__, pair, passkey
 from . import sign as devsign
 from .passkey import PasskeyError
 from .rooms import Denied, Rooms, h
@@ -238,6 +238,11 @@ def sentence(ev, room, d, actor=None):
             "console_recovery_new": "New sign-in recovery codes were made.",
             "console_passkey_add": "A passkey was added for the console.",
             "console_passkey_remove": "A passkey was removed from the console.",
+            "pair_request": f"{n('machine')} asked to join (key {n('fingerprint')}).",
+            "pair_approve": f"{n('machine')} was approved to join (key {n('fingerprint')}).",
+            "pair_deny": f"{n('machine')} was denied.", "pair_code_fail": "A pairing code that no machine is waiting with was tried.",
+            "device_key_add": f"A signing key was added for {n('machine')}.",
+            "device_key_revoke": f"The signing key for {n('machine')} was revoked.",
             "token_add": f"A machine token was added for {n('machine')}" + (" (carried over from 2.x)." if n("imported") else "."),
             "token_revoke": f"The token for {n('machine')} was revoked.",
             "write": f"A memory was saved{w}.", "update": f"A memory was changed{w}.",
@@ -350,18 +355,21 @@ async function post(url, fields) {
   if (!r.ok) throw new Error(j.error || 'That did not work.');
   return j;
 }
-const login = document.querySelector('[data-passkey-login]');
-if (login) login.addEventListener('click', async () => {
+async function prove(begin, finish, fields) {
   try {
     say('Waiting for your passkey...');
-    const o = await post('/console/login/passkey/begin', {});
+    const o = await post(begin, fields);
     const c = await navigator.credentials.get({publicKey: {challenge: u2b(o.challenge), rpId: o.rpId, userVerification: 'required', timeout: 60000,
       allowCredentials: o.allow.map(id => ({type: 'public-key', id: u2b(id)}))}});
-    const j = await post('/console/login/passkey/finish', {data: JSON.stringify({id: b2u(c.rawId), clientDataJSON: b2u(c.response.clientDataJSON),
+    const j = await post(finish, {...fields, data: JSON.stringify({id: b2u(c.rawId), clientDataJSON: b2u(c.response.clientDataJSON),
       authenticatorData: b2u(c.response.authenticatorData), signature: b2u(c.response.signature)})});
     location.href = j.to;
   } catch (x) { say(x.message || 'Cancelled.'); }
-});
+}
+const login = document.querySelector('[data-passkey-login]');
+if (login) login.addEventListener('click', () => prove('/console/login/passkey/begin', '/console/login/passkey/finish', {}));
+for (const b of document.querySelectorAll('[data-passkey-pair]')) b.addEventListener('click', () => prove('/console/pair/begin', '/console/pair/finish',
+  {csrf: b.dataset.csrf, id: b.dataset.passkeyPair, code: document.getElementById('pair-' + b.dataset.passkeyPair).value}));
 const add = document.querySelector('[data-passkey-add]');
 if (add) add.addEventListener('click', async () => {
   try {
@@ -381,10 +389,15 @@ if (add) add.addEventListener('click', async () => {
 """
 
 
+def host_in(host, hosts):
+    return any(host == p or (p.endswith(":*") and host.rpartition(":")[0] == p[:-2]) for p in hosts)
+
+
 def mount(app, store, link, hosts, remote=False, tailscale_users=(), owner="Owner", tailscale_auto=False, tailscale_socket=False, origins=()):
     """Add /console routes to the fleet app. remote=False: loopback clients only, no proxied requests, except
     requests Tailscale Serve proxies from one of tailscale_users (its Tailscale-User-Login header; never Funnel)."""
     store.db.executescript(SCHEMA)
+    pair.setup(store)
     origins = tuple(o.rstrip("/") for o in origins)  # the public addresses passkeys and forms may come from, e.g. https://host:28900
     tailscale_auto = tailscale_auto and tailscale_socket  # no code needed only when the identity cannot be faked: socket mode
     rooms_url = os.environ.get("HAIVEMIND_ROOMS_URL", "http://127.0.0.1:8910").rstrip("/")
@@ -400,7 +413,7 @@ def mount(app, store, link, hosts, remote=False, tailscale_users=(), owner="Owne
         return not o or o == f"{scheme(req)}://{req.headers['host']}" or o in origins
 
     def host_ok(host):
-        return any(host == p or (p.endswith(":*") and host.rpartition(":")[0] == p[:-2]) for p in hosts)
+        return host_in(host, hosts)
 
     def guard(fn, auth=True):
         async def ep(req):
@@ -501,8 +514,16 @@ def mount(app, store, link, hosts, remote=False, tailscale_users=(), owner="Owne
         ch = json.loads(passkey.unb64u(d["clientDataJSON"])).get("challenge", "")
         if store.db.execute("delete from console_challenge where challenge=? and kind=? and expires>?", (ch, kind, time.time())).rowcount != 1:
             raise PasskeyError("That took too long. Try again.")
-        _, rp, raw = passkey.client_data(d["clientDataJSON"], "webauthn." + ("get" if kind == "get" else "create"), ch, origins)
+        _, rp, raw = passkey.client_data(d["clientDataJSON"], "webauthn." + ("create" if kind == "create" else "get"), ch, origins)
         return d, rp, raw
+
+    def pk_verify(d, rp, raw):
+        row = store.db.execute("select * from console_passkey where cred_id=?", (str(d.get("id", "")),)).fetchone()
+        if not row:
+            raise PasskeyError("That passkey is not registered here.")
+        count = passkey.verify_assertion(passkey.unb64u(row["x"]), passkey.unb64u(row["y"]), rp, d["authenticatorData"], raw,
+                                         d["signature"], row["count"])
+        store.db.execute("update console_passkey set count=?, used=? where cred_id=?", (count, time.time(), row["cred_id"]))
 
     async def pk_login_begin(req):
         try:
@@ -521,12 +542,7 @@ def mount(app, store, link, hosts, remote=False, tailscale_users=(), owner="Owne
                 raise PasskeyError("too large")
             f = {k: str(v) for k, v in (await req.form()).items()}
             d, rp, raw = read_data(f, "get")
-            row = store.db.execute("select * from console_passkey where cred_id=?", (str(d.get("id", "")),)).fetchone()
-            if not row:
-                raise PasskeyError("That passkey is not registered here.")
-            count = passkey.verify_assertion(passkey.unb64u(row["x"]), passkey.unb64u(row["y"]), rp, d["authenticatorData"], raw,
-                                             d["signature"], row["count"])
-            store.db.execute("update console_passkey set count=?, used=? where cred_id=?", (count, time.time(), row["cred_id"]))
+            pk_verify(d, rp, raw)
         except (PasskeyError, KeyError, ValueError, TypeError, AttributeError) as x:
             if failed(req.scope):
                 return jerr("Too many attempts. Wait a minute, then try again.", 429)
@@ -558,6 +574,57 @@ def mount(app, store, link, hosts, remote=False, tailscale_users=(), owner="Owne
             return jerr(str(x) if isinstance(x, PasskeyError) else "That did not work.", 400)
         store.audit("console_passkey_add", None, ACTOR)
         return JSONResponse({"ok": True}, headers=HDRS)
+
+    # ---------- a new machine: the code, then a fresh passkey touch for exactly that request. A session is not enough. ----------
+    async def pair_begin(req, s, f):
+        try:
+            o = pk_origin(req)
+            ids = [r["cred_id"] for r in store.db.execute("select cred_id from console_passkey")]
+            if not ids:
+                raise PasskeyError("No passkey is set up.")
+            r = pair.find(store, f.get("code", ""), ACTOR)
+            if str(r["id"]) != f.get("id"):
+                raise ValueError("That code belongs to another machine in the list.")
+            why = pair.blocked(store, r["machine"], r["pubkey"])
+            if why:
+                raise ValueError(why)
+        except ValueError as x:
+            return jerr(str(x), 403)
+        return JSONResponse({"challenge": new_chal(f"pair:{r['id']}"), "rpId": passkey.rp_id_of(o), "allow": ids}, headers=HDRS)
+
+    async def pair_finish(req, s, f):
+        try:
+            pk_origin(req)
+            pid = int(f.get("id", ""))
+            pk_verify(*read_data(f, f"pair:{pid}"))
+        except (PasskeyError, KeyError, ValueError, TypeError, AttributeError) as x:
+            if failed(req.scope):
+                return jerr("Too many attempts. Wait a minute, then try again.", 429)
+            return jerr(str(x) if isinstance(x, PasskeyError) else "That did not work.", 403)
+        try:
+            pair.approve(store, pid, ACTOR)
+        except ValueError as x:
+            return jerr(str(x), 409)
+        return JSONResponse({"to": "/console"}, headers=HDRS)
+
+    async def pair_deny(req, s, f):
+        with contextlib.suppress(ValueError):  # already decided or not a number: the list shows what is left
+            pair.deny(store, int(f.get("id", "")), ACTOR)
+        return RedirectResponse("/console", 303, headers=HDRS)
+
+    def pair_cards(s):
+        keys = origins and store.db.execute("select 1 from console_passkey").fetchone()
+        out = ""
+        for r in pair.waiting(store):
+            ok = (f'<input id="pair-{r["id"]}" autocomplete="off" maxlength="12" placeholder="pairing code" aria-label="Pairing code"> '
+                  f'<button class="primary" data-passkey-pair="{r["id"]}" data-csrf="{e(s["csrf"])}">Approve with passkey</button>' if keys else
+                  '<span class="muted">Approve at a terminal on the server: <span class="mono">haivemind approve &lt;code&gt;</span>. '
+                  'To approve here, add a passkey in Settings.</span>')
+            out += (f'<section class="card pad needs"><div class="needs-row"><div class="what"><strong>{e(r["machine"])}</strong> wants to join your fleet'
+                    f'<div class="muted">Key fingerprint <span class="mono">{e(r["fingerprint"])}</span>, from {e(r["src"])}, asked {when(r["created"])}. '
+                    'Approve only if the name and the fingerprint match what that machine shows. It gets full access to your memories.</div></div>'
+                    f'{ok}{form(s, "/console/pair/deny", hidden(id=r["id"]) + "<button class=danger>Deny</button>", "inline")}</div></section>')
+        return out + ('<p id="pk-msg" class="muted" role="status"></p><script src="/console/passkey.js"></script>' if out and keys else "")
 
     async def passkey_js(req):
         return Response(PASSKEY_JS, media_type="text/javascript", headers=HDRS)
@@ -647,7 +714,7 @@ def mount(app, store, link, hosts, remote=False, tailscale_users=(), owner="Owne
 
     # ---------- Home ----------
     async def home(req, s, f):
-        st, R, needs = store.stats(), rooms(), []
+        st, R, needs = store.stats(), rooms(), [pair_cards(s)]
         if R:
             for m in R.db.execute("select room, name from members where status='pending' order by created"):
                 needs.append(
@@ -664,7 +731,7 @@ def mount(app, store, link, hosts, remote=False, tailscale_users=(), owner="Owne
         about = ('<section class="card pad about"><strong>What this is.</strong> HaiveMind is the shared memory for your AI agents. Your agents '
                  'write and read memories through their connection to it; this console is where you, the owner, watch, search, approve '
                  'shares and manage rooms. <a href="/console/help">How it fits together</a></section>')
-        body = "<h1>Home</h1>" + about + (("<h2>Needs you</h2>" + "".join(needs)) if needs else "") + f"""
+        body = "<h1>Home</h1>" + about + (("<h2>Needs you</h2>" + "".join(needs)) if any(needs) else "") + f"""
 <div class="grid"><div><h2>Fleet</h2><section class="card pad"><div class="space-head"><strong>Your machines</strong><span class="tag fleet">Private</span></div>
 <dl class="facts"><dt>Memories</dt><dd>{st['total_memories']:,} in {len(st['categories'])} categories</dd><dt>Deleted</dt><dd>{st['deleted']:,}</dd>
 <dt>Machines</dt><dd>{len(st['machines'])}</dd><dt>Last write</dt><dd>{when(last[0]['updated_at']) if last else '-'}</dd><dt>Search</dt><dd>{e(st['search'])}</dd></dl></section></div>
@@ -949,7 +1016,8 @@ Tokens named <span class="mono">legacy-*</span> were carried over when this flee
 HaiveMind skill; you do not type memories into the console.</p>
 <p><strong>This console</strong> is for you, the owner: watch what was saved, search and fix memories, approve or reject shares from rooms, manage
 rooms and invites, and add a token for another machine. It is not where agents work, and agents cannot sign in to it.</p>
-<h2>Add a machine</h2><p>Settings, Machine tokens, add a name. The console shows the token once with the line that connects an agent there.</p>
+<h2>Add a machine</h2><p>On the new machine run <span class="mono">haivemind join</span> with this server's address. It shows a pairing code; approve it on Home with your
+passkey, or with <span class="mono">haivemind approve</span> at a terminal here. The token goes straight to that machine. To do it by hand instead: Settings, Machine tokens, add a name. The console shows the token once with the line that connects an agent there.</p>
 <h2>Share with someone else</h2><p>A room is a separate space shared with another person's agents. Create the room, make an invite on its page, and send them the link yourself.
 When they open it they see a six-digit code; you type that code to approve them. Anything their agents send is held for you if a rule says so.</p>
 <h2>Where to look</h2><p>Home shows what needs you. Memories searches. Rooms lists shared spaces. Audit is a plain history of who did what. Nothing in the audit holds
@@ -970,7 +1038,8 @@ memory content, only who, what and how many.</p></section>"""
                               ("/console/rooms/{room}", room, ["GET"]), ("/console/rooms/{room}/{act}", room_post, ["POST"]),
                               ("/console/audit", audit, ["GET"]), ("/console/help", help_page, ["GET"]), ("/console/settings", settings, ["GET"]),
                               ("/console/settings/{act}", settings_post, ["POST"]),
-                              ("/console/passkey/register-begin", pk_reg_begin, ["POST"]), ("/console/passkey/register-finish", pk_reg_finish, ["POST"]), ("/console/logout", logout, ["POST"]),
+                              ("/console/passkey/register-begin", pk_reg_begin, ["POST"]), ("/console/passkey/register-finish", pk_reg_finish, ["POST"]), ("/console/pair/begin", pair_begin, ["POST"]),
+                              ("/console/pair/finish", pair_finish, ["POST"]), ("/console/pair/deny", pair_deny, ["POST"]), ("/console/logout", logout, ["POST"]),
                               ("/console/theme", set_theme, ["POST"])):
         app.add_route(path, guard(fn), methods=methods)
         if "GET" not in methods:  # someone opened a form address: a console page, not a bare 405

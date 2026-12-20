@@ -32,7 +32,7 @@ You should see `"status":"healthy"`.
 
 Paste the command `init` printed into your terminal. For Claude Code it starts with `claude mcp add --transport http haivemind`. Restart the agent so it loads the new tools.
 
-Other clients: `haivemind connect hermes|omp|codex|json <machine>`. See [Add another machine](add-a-machine.md).
+Other machines: run `haivemind join` on them. Other clients: `haivemind connect hermes|omp|codex|json <machine>`. See [Add another machine](add-a-machine.md).
 
 ## Try it
 

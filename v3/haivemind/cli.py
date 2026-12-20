@@ -1,6 +1,6 @@
 """haivemind CLI. Granting, approving and revoking access live here only, never in MCP,
 and they refuse to run without a terminal: a person runs them."""
-import argparse, datetime, getpass, json, os, platform, socket, sqlite3, subprocess, sys, tomllib, urllib.request, warnings
+import argparse, datetime, getpass, json, os, platform, re, socket, sqlite3, subprocess, sys, tomllib, urllib.request, warnings
 from pathlib import Path
 
 from . import __version__
@@ -19,6 +19,7 @@ vectors = true               # hybrid search when installed with the [vectors] e
 # console_tailscale_auto = false  # true: those Tailscale logins are signed in with no code (so can any program on this host, through Serve
 # console_tailscale_socket = "~/.local/share/haivemind/tailscale.sock"  # Serve reaches the console here (tailscale serve --bg unix:PATH); needed for auto sign-in
 # console_origins = ["https://your-host.ts.net"]  # the addresses the console is opened at; needed for passkeys and for forms behind Serve
+# pairing = true             # false: refuse `haivemind join` requests from new machines
 # console_tailscale_users = ["you@example.com"]  # also allow these logins through Tailscale Serve (never Funnel)
 
 [rooms]                      # a second process: haivemind serve --rooms. It never opens the fleet store.
@@ -168,6 +169,16 @@ def main(argv=None, prog="haivemind"):
     kr = k.add_parser("register", help="add a device's public key to the fleet registry (run on the fleet server, by a person)")
     kr.add_argument("machine"); kr.add_argument("pubkey")
     k.add_parser("revoke").add_argument("machine")
+    j = sub.add_parser("join", help="run on a NEW machine: pair it with your HaiveMind server")
+    j.add_argument("url", nargs="?", help="the server's address, e.g. https://box.example.ts.net (or set HAIVEMIND_URL)")
+    j.add_argument("--machine", default=re.sub(r"[^A-Za-z0-9_.-]", "-", socket.gethostname().split(".")[0]))
+    j.add_argument("--agent", action="append", choices=["hermes", "claude", "omp", "codex"],
+                   help="connect this agent (repeatable); without it, each agent found here is offered")
+    ap = sub.add_parser("approve", help="run on the server: let a machine that shows this pairing code join (no code: list who is waiting)")
+    ap.add_argument("code", nargs="?")
+    sub.add_parser("deny", help="run on the server: turn a waiting machine away").add_argument("code")
+    cr = sub.add_parser("credential", help="for agent configs: write this machine's auth header to a pipe")
+    cr.add_argument("--token", action="store_true", help="the bare token instead of a JSON header")
     cn = sub.add_parser("connect", help="mint a token for a machine, print its MCP client config, install the agent skill")
     cn.add_argument("client", choices=["claude", "hermes", "omp", "codex", "json"]); cn.add_argument("machine")
     cn.add_argument("--no-skill", action="store_true", help="do not install the HaiveMind skill for this agent")
@@ -205,6 +216,25 @@ def main(argv=None, prog="haivemind"):
     rooms_dir = Path(cfg["rooms"]["data_dir"]).expanduser()
     fleet_url = f"http://{cfg['listen']}/mcp"
 
+    if a.cmd == "credential":
+        from . import join
+        if sys.stdout.isatty():
+            sys.exit("refused: this would show the token on screen; it is meant for an agent's config")
+        c = join.client() or sys.exit("this machine has not joined: run haivemind join")
+        return print(c["token"] if a.token else json.dumps({"Authorization": f"Bearer {c['token']}"}))
+    if a.cmd == "join":
+        from . import join
+        tty = sys.stdin.isatty() and sys.stdout.isatty()
+        url = a.url or os.environ.get("HAIVEMIND_URL") or (tty and input("HaiveMind server address: ").strip())
+        if not url:
+            sys.exit("which server? haivemind join https://your-server")
+        try:
+            return join.join(url, a.machine, a.agent, (lambda s: input(s).strip().lower() in ("", "y", "yes")) if tty else None,
+                             lambda s: print(s, flush=True))
+        except join.JoinError as e:
+            sys.exit(f"not joined: {e}")
+        except (KeyboardInterrupt, EOFError):
+            sys.exit("\nstopped")
     if a.cmd == "init":
         from .fleet import Store
         h, new = home(), not (home() / "config.toml").exists()
@@ -214,7 +244,7 @@ def main(argv=None, prog="haivemind"):
             (h / "config.toml").write_text(CONFIG.format(rooms_dir=rooms_dir))
         print(f"data dir {h} (mode 700)\nconfig   {h / 'config.toml'}")
         if S.tokens():
-            return print("already initialised. New machine: haivemind connect <claude|hermes|omp|codex|json> <machine>")
+            return print("already initialised. New machine: run haivemind join <this server's https address> on it")
         token = S.token_add(a.machine)
         print(f"\nToken for {a.machine}, shown once. Store it like a password:\n{token}\n")
         print(f"Start the server: haivemind serve\nThen add it to your agent (Claude Code):\n{snippet('claude', fleet_url, token)}")
@@ -229,7 +259,8 @@ def main(argv=None, prog="haivemind"):
         hosts = ["127.0.0.1:*", "localhost:*", *cfg["allowed_hosts"]]
         return serve(store(cfg), RoomLink(rooms_dir, f"http://{cfg['rooms']['listen']}"), a.host or host, a.port or port, hosts,
                      cfg.get("console_remote", False), tuple(cfg.get("console_tailscale_users", [])), cfg.get("owner", "Owner"),
-                     cfg.get("console_tailscale_auto", False), cfg.get("console_tailscale_socket", ""), tuple(cfg.get("console_origins", [])))
+                     cfg.get("console_tailscale_auto", False), cfg.get("console_tailscale_socket", ""), tuple(cfg.get("console_origins", [])),
+                     cfg.get("pairing", True))
     if a.cmd == "doctor":
         return doctor(cfg)
 
@@ -268,6 +299,23 @@ def main(argv=None, prog="haivemind"):
                 print(f"registered {a.machine}'s signing key (fingerprint {sign.fingerprint(a.pubkey)})")
             else:
                 person(); print(f"revoked {store(cfg).device_key_revoke(a.machine, actor='person')} key(s) for {a.machine}")
+        elif a.cmd in ("approve", "deny"):
+            from . import pair
+            S = store(cfg)
+            pair.setup(S)
+            if not a.code:
+                for x in pair.waiting(S):
+                    print(f"{x['machine']:20} key {x['fingerprint']}  from {x['src']}  asked {when(x['created'])}")
+                return print("To let one in: haivemind approve <the code it shows>")
+            person()
+            x = pair.find(S, a.code, "person")
+            if a.cmd == "deny":
+                return print(f"denied {pair.deny(S, x['id'], 'person')}")
+            print(f"Machine:          {x['machine']}\nKey fingerprint:  {x['fingerprint']}\nAsked from:       {x['src']}, {when(x['created'])}")
+            print("Check that the name and the fingerprint match what that machine shows. It gets full access to your memories.")
+            if input("Approve? [y/N] ").strip().lower() not in ("y", "yes"):
+                return print(f"not approved; still waiting. To turn it away: {prog} deny {a.code}")
+            print(f"{pair.approve(S, x['id'], 'person')} approved. It finishes by itself within a few seconds.")
         elif a.cmd == "connect":
             person()
             if not a.no_skill:  # before the token, so a refusal leaves no orphan token behind
