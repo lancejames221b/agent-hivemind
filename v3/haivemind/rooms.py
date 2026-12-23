@@ -27,6 +27,21 @@ create table if not exists pending(id text primary key, room text not null, by_m
   payload text not null, reasons text not null, created real not null, status text not null);
 create table if not exists audit(seq integer primary key autoincrement, ts real not null, room text, actor text,
   event text not null, detail text not null, prev text not null, hash text not null);
+create table if not exists entries(
+  id text primary key, room text not null, author text not null,
+  type text not null check(type in ('note','decision','handoff')),
+  to_member text, open integer not null check(open in (0,1)),
+  proven text not null check(proven in ('proven','lead')),
+  reply_to text, detail_location text, source text not null,
+  content text not null, created real not null, prev text not null, hash text not null);
+create index if not exists entries_room_created on entries(room, created);
+create table if not exists foreign_reads(owner text primary key, last_foreign_read real not null);
+create trigger if not exists entries_no_replace before insert on entries
+  begin select raise(abort, 'entries are append-only') where exists(select 1 from entries where id=new.id); end;
+create trigger if not exists entries_no_update before update on entries
+  begin select raise(abort, 'entries are append-only'); end;
+create trigger if not exists entries_no_delete before delete on entries
+  begin select raise(abort, 'entries are append-only'); end;
 """
 
 DEFAULT_POLICY = '''# What the owner's side may put into this room without a person approving it.
@@ -42,6 +57,7 @@ global = "auto"
 decision = "auto"
 status = "auto"
 handoff = "auto"
+note = "auto"
 code = "ask"
 infrastructure = "ask"
 credentials = "never"
@@ -239,6 +255,8 @@ class Rooms(Audited):
             return self._insert_memory(m, **payload)
         if p["kind"] == "update":
             return self._apply_update(m, **payload)
+        if p["kind"] == "entry":
+            return self._insert_entry(m, **payload)
         return self._insert_handoff(m, **payload)
 
     # ---------- token to scope: the one choke point ----------
@@ -270,9 +288,10 @@ class Rooms(Audited):
         rules += [("never", f"tag:{t}") for t in tags if t in p.get("never_tags", [])]
         if source != "fleet":
             rules.append(("ask", f"outside_source:{source}"))
-        if m["last_foreign_read"] and now - m["last_foreign_read"] < p["taint_minutes"] * 60:
+        fr = self.db.execute("select last_foreign_read from foreign_reads where owner=?", (m["name"],)).fetchone()
+        if fr and fr[0] and now - fr[0] < p["taint_minutes"] * 60:
             rules.append(("ask", "taint:read_room_content_recently"))
-        recent = self.db.execute("select count(*) from audit where room=? and actor=? and event in ('write','handoff') and ts>?",
+        recent = self.db.execute("select count(*) from audit where room=? and actor=? and event in ('write','handoff','entry') and ts>?",
                                  (m["room"], m["name"], now - 3600)).fetchone()[0]
         if recent >= p["max_auto_per_hour"]:
             rules.append(("ask", "cap:max_auto_per_hour"))
@@ -304,7 +323,8 @@ class Rooms(Audited):
 
     def _seen(self, m, rows):
         if m["role"] == "owner" and any(r.get("author", r.get("from")) not in (m["name"], None) for r in rows):
-            self.db.execute("update members set last_foreign_read=? where id=?", (time.time(), m["id"]))
+            self.db.execute("insert into foreign_reads values(?,?) on conflict(owner) do update set last_foreign_read=excluded.last_foreign_read",
+                            (m["name"], time.time()))
         return rows
 
     def _mem(self, r):
@@ -404,6 +424,67 @@ class Rooms(Audited):
                         (hid, m["room"], m["name"], to, title, json.dumps(fields), json.dumps(refs), "open", now, now))
         self.audit("handoff", m["room"], m["name"], handoff=hid, to=to, refs=len(refs))
         return {"status": "open", "handoff_id": hid}
+
+    def add_entry(self, m, type, content, to=None, open=True, proven="lead", reply_to=None, detail_location=None, source="fleet"):
+        if type not in ("note", "decision", "handoff"):
+            raise Denied("type must be one of note, decision, handoff")
+        if proven not in ("proven", "lead"):
+            raise Denied("proven must be proven or lead")
+        if to and not self.db.execute("select 1 from members where room=? and name=? and status='active'", (m["room"], to)).fetchone():
+            raise Denied(f"{to} is not an active member of {m['room']}. A person must invite them.")
+        if reply_to and not self.db.execute("select 1 from entries where id=? and room=?", (reply_to, m["room"])).fetchone():
+            raise Denied("reply_to is not an entry in this room")
+        payload = {"type": type, "content": content, "to": to, "open": open, "proven": proven,
+                   "reply_to": reply_to, "detail_location": detail_location, "source": source}
+        text = "\n".join(x for x in (content, detail_location, source) if x)
+        return self._gate(m, "entry", text, type, [], source, payload) or self._insert_entry(m, **payload)
+
+    def _insert_entry(self, m, **payload):
+        own = not self.db.in_transaction
+        if own:  # reading the previous hash and inserting is one step, also against another process on the same file
+            self.db.execute("begin immediate")
+        try:
+            eid = "e-" + uuid.uuid4().hex[:12]
+            prev_row = self.db.execute("select hash from entries where room=? order by rowid desc limit 1", (m["room"],)).fetchone()
+            prev = prev_row[0] if prev_row else "0" * 64
+            created = time.time()
+            type, to, open, proven = payload["type"], payload.get("to"), payload.get("open", True), payload["proven"]
+            reply_to, detail_location, source, content = payload.get("reply_to"), payload.get("detail_location"), payload["source"], payload["content"]
+            digest = h(f"{prev}|{eid}|{m['room']}|{m['name']}|{type}|{to or ''}|{int(open)}|{proven}|{reply_to or ''}|{detail_location or ''}|{source}|{content}|{created}")
+            self.db.execute("insert into entries values(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                           (eid, m["room"], m["name"], type, to, int(open), proven, reply_to, detail_location, source, content, created, prev, digest))
+            self.audit("entry", m["room"], m["name"], entry=eid, type=type)
+        except BaseException:
+            if own:
+                self.db.execute("rollback")
+            raise
+        if own:
+            self.db.execute("commit")
+        return {"status": "stored", "entry_id": eid}
+
+    def _entry(self, r):
+        return dict(r) | {"untrusted": True}
+
+    def get_entry(self, m, entry_id):
+        r = self.db.execute("select * from entries where id=? and room=?", (entry_id, m["room"])).fetchone()
+        if not r:
+            raise Denied("no such entry in this room")
+        self.audit("read", m["room"], m["name"], entry=entry_id)
+        return self._seen(m, [self._entry(r)])[0]
+
+    def list_entries(self, m, limit=50, offset=0):
+        limit = max(1, min(int(limit), 50))
+        rows = self.db.execute("select * from entries where room=? order by created desc limit ? offset ?",
+                               (m["room"], limit, int(offset))).fetchall()
+        self.audit("read", m["room"], m["name"], tool="list_entries", results=len(rows))
+        return self._seen(m, [self._entry(r) for r in rows])
+
+    def entries_for(self, m, limit=50):
+        limit = max(1, min(int(limit), 50))
+        rows = self.db.execute("select * from entries where room=? and to_member=? order by created limit ?",
+                               (m["room"], m["name"], limit)).fetchall()
+        self.audit("read", m["room"], m["name"], tool="entries_for", results=len(rows))
+        return self._seen(m, [self._entry(r) for r in rows])
 
     def update_handoff(self, m, handoff_id, status, note=None):
         if status not in HANDOFF_STATUS:

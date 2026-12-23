@@ -114,6 +114,28 @@ def update_handoff(ctx: Context, handoff_id: str, status: str, note: str | None 
     """Set a handoff to claimed, done or returned. Only its sender or receiver can."""
     return run(rooms.update_handoff, me(ctx), handoff_id, status, note)
 
+@mcp.tool()
+def add_entry(ctx: Context, type: str, content: str, to: str | None = None, open: bool = True,
+              proven: str = "lead", reply_to: str | None = None, detail_location: str | None = None,
+              source: str = "fleet") -> dict:
+    """Append a typed, immutable entry (note, decision or handoff) to this room."""
+    return run(rooms.add_entry, me(ctx), type, content, to, open, proven, reply_to, detail_location, source)
+
+@mcp.tool()
+def get_entry(ctx: Context, entry_id: str) -> dict:
+    """One entry by id, from this room only."""
+    return run(rooms.get_entry, me(ctx), entry_id)
+
+@mcp.tool()
+def list_entries(ctx: Context, limit: int = 50, offset: int = 0) -> list[dict]:
+    """Newest entries in this room."""
+    return run(rooms.list_entries, me(ctx), limit, offset)
+
+@mcp.tool()
+def entries_for(ctx: Context, limit: int = 50) -> list[dict]:
+    """Entries addressed to you in this room."""
+    return run(rooms.entries_for, me(ctx), limit)
+
 
 # ---------- auth: one bearer token per request, resolved once, before any tool ----------
 fails: dict[str, deque] = {}

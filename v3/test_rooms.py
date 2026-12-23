@@ -64,7 +64,7 @@ class Rooms(unittest.TestCase):
         self.assertIn("error", call(self.c, self.bob, "delete_memory", memory_id=sec["memory_id"]))
 
     def test_05_policy(self):
-        R.db.execute("update members set last_foreign_read=null where room='gg' and role='owner'")
+        R.db.execute("delete from foreign_reads where owner='alice'")
         ok = call(self.c, self.owner, "store_memory", content="Decision: retry with backoff", category="decision")
         self.assertEqual(ok["status"], "stored")
         held = call(self.c, self.owner, "store_memory", content="see /home/alice/dev/x", category="decision")
@@ -86,7 +86,7 @@ class Rooms(unittest.TestCase):
         self.assertIn("taint:read_room_content_recently", held["reasons"])
 
     def test_07_handoff_round_trip(self):
-        R.db.execute("update members set last_foreign_read=null where room='gg' and role='owner'")
+        R.db.execute("delete from foreign_reads where owner='alice'")
         m = call(self.c, self.owner, "store_memory", content="Ingest retry design note", category="decision")["memory_id"]
         h = call(self.c, self.owner, "handoff", to="bob", title="Ingest retry", current_state="Wrapper in.",
                  next_work=["Run load script", "Open PR"], known_issues=["No dead-letter path"],
@@ -125,7 +125,8 @@ class Rooms(unittest.TestCase):
                         json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
         names = {t["name"] for t in server.rpc(r.text)["result"]["tools"]}
         self.assertEqual(names, {"inbox", "search_memories", "get_recent_memories", "retrieve_memory", "store_memory",
-                                 "update_memory", "delete_memory", "handoff", "update_handoff"})
+                                 "update_memory", "delete_memory", "handoff", "update_handoff", "add_entry",
+                                 "get_entry", "list_entries", "entries_for"})
 
     def test_12_valid_token_survives_a_flood(self):
         server.fails.clear(); server.calls.clear()
