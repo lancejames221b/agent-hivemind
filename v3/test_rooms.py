@@ -18,6 +18,8 @@ def call(c, token, tool, **args):
     if r.status_code != 200:
         return r.status_code
     res = server.rpc(r.text)["result"]
+    if res.get("isError"):
+        return {"error": res["content"][0]["text"]}
     return res.get("structuredContent", {}).get("result") or json.loads(res["content"][0]["text"])
 
 
@@ -195,6 +197,36 @@ class Rooms(unittest.TestCase):
         res = call(self.c, self.bob, "update_handoff", handoff_id=hid, status="done", note="password=hunter2hunter2")
         self.assertIn("error", str(res))
         self.assertEqual(R.db.execute("select status from handoffs where id=?", (hid,)).fetchone()[0], "open")
+
+    def test_19_create_room_idempotent(self):
+        p1 = R.create_room("idem", "alice")
+        token_before = p1.read_text()
+        p2 = R.create_room("idem", "alice")
+        self.assertEqual(p1, p2)
+        self.assertEqual(p2.read_text(), token_before)
+        with self.assertRaises(Denied):
+            R.create_room("idem", "bob")
+
+    def test_20_inbox_shows_addressed_entries(self):
+        first = call(self.c, self.bob, "add_entry", type="note", to="alice", content="inbox entry for alice one")
+        second = call(self.c, self.bob, "add_entry", type="note", to="alice", content="inbox entry for alice two")
+        self.assertEqual(second["status"], "stored")
+        box = call(self.c, self.owner, "inbox")
+        ids = [e["id"] for e in box["entries"]]
+        self.assertIn(first["entry_id"], ids)
+        self.assertLess(ids.index(second["entry_id"]), ids.index(first["entry_id"]))
+
+    def test_21_secret_refusal_identical_owner_guest(self):
+        secret = "AKIA" + "Q" * 16
+        owner = call(self.c, self.owner, "store_memory", content=f"key {secret}", category="global")
+        guest = call(self.c, self.bob, "store_memory", content=f"key {secret}", category="global")
+        self.assertEqual(owner["error"], guest["error"])
+
+    def test_22_tool_error_is_error(self):
+        r = self.c.post("/mcp", headers=HDR | {"Authorization": f"Bearer {self.owner}"},
+                        json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                              "params": {"name": "get_entry", "arguments": {"entry_id": "e-missing"}}})
+        self.assertTrue(server.rpc(r.text)["result"].get("isError"))
 
 
 if __name__ == "__main__":

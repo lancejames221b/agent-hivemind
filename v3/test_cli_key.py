@@ -82,6 +82,46 @@ class KeyCommand(unittest.TestCase):
         _, pub = sign.generate_device_key(machine, key_dir=self.keydir, force=True)
         return pub
 
+    def test_init_writes_rooms_default(self):
+        from pathlib import Path
+        import socket
+        text = (Path(self.home) / "config.toml").read_text()
+        self.assertIn('listen = "0.0.0.0:8910"', text)
+        rooms = text[text.index("[rooms]"):]
+        public_url = [ln for ln in rooms.splitlines() if ln.startswith("public_url")][0]
+        self.assertNotIn("127.0.0.1", public_url)
+        os.environ.pop("HAIVEMIND_ROOMS_HOSTS", None)
+        cli.config()
+        hosts = os.environ["HAIVEMIND_ROOMS_HOSTS"]
+        self.assertIn(socket.gethostname().lower(), hosts)
+
+    def test_init_writes_rooms_default_mixed_case_hostname(self):
+        from pathlib import Path
+        new_home = tempfile.mkdtemp(prefix="hvm-cli-key-home2-")
+        self.addCleanup(lambda: shutil.rmtree(new_home, ignore_errors=True))
+        old_home = os.environ["HAIVEMIND_HOME"]
+        try:
+            os.environ["HAIVEMIND_HOME"] = new_home
+            with patch.object(cli.socket, "gethostname", return_value="MyBox"):
+                self.run_ok("init", "--machine", "test-device")
+            text = (Path(new_home) / "config.toml").read_text()
+            public_url = [ln for ln in text[text.index("[rooms]"):].splitlines() if ln.startswith("public_url")][0]
+            self.assertIn("http://mybox:8910", public_url)
+        finally:
+            os.environ["HAIVEMIND_HOME"] = old_home
+
+    def test_room_create_cli_different_owner_and_archived(self):
+        rooms_dir = tempfile.mkdtemp(prefix="hvm-cli-rooms-")
+        self.addCleanup(lambda: shutil.rmtree(rooms_dir, ignore_errors=True))
+        os.environ["HAIVEMIND_ROOMS_DIR"] = rooms_dir
+        out = self.run_ok("room", "create", "proj", "--owner", "alice")
+        self.assertIn("room proj created, owner alice", out)
+        _, code = self.run_("room", "create", "proj", "--owner", "mallory")
+        self.assertNotEqual(code, 0)
+        self.run_ok("room", "archive", "proj")
+        _, code = self.run_("room", "create", "proj", "--owner", "alice")
+        self.assertNotEqual(code, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

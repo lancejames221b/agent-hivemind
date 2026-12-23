@@ -20,7 +20,13 @@ if ! bin=$(find_it); then
 elif ! "$bin" join --help >/dev/null 2>&1; then
     echo "$bin is an older HaiveMind without 'join'. Upgrade it, then run this again." >&2; exit 1
 fi
+if command -v haivemind >/dev/null 2>&1; then cmd=haivemind; else
+    if command -v uv >/dev/null 2>&1; then uv tool update-shell || true
+    elif command -v pipx >/dev/null 2>&1; then pipx ensurepath || true; fi
+    cmd=$bin
+    echo "haivemind is not on PATH in this shell. Open a new terminal, or run it as $bin"
+fi
 if [ $# -gt 0 ]; then exec "$bin" join "$@"; fi
 echo "Installed: $bin"
-echo "On the server:          haivemind init"
-echo "On every other machine: haivemind join https://your-server"
+echo "On the server:          $cmd init"
+echo "On every other machine: $cmd join https://your-server"

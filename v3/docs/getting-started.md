@@ -6,6 +6,8 @@ You need Python 3.11 or later.
 
 ```sh
 pipx install haivemind
+pipx ensurepath   # or: uv tool update-shell
+# open a new terminal so `haivemind` is on PATH
 ```
 
 You should see `haivemind` listed as installed. `uv tool install haivemind` works too.

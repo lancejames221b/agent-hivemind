@@ -14,7 +14,7 @@ You should see `room proj created, owner alice` and the path of an owner token f
 haivemind serve --rooms
 ```
 
-This starts a second process on `127.0.0.1:8910`. It never opens your fleet store. Set `[rooms] public_url` to the address guests reach, add its host name to `[rooms] allowed_hosts`, and put TLS in front of port 8910.
+This starts a second process on every interface (`0.0.0.0:8910`, plain HTTP). It never opens your fleet store. The default `[rooms] public_url` is `http://<your-host>:8910` and its host is accepted automatically; set `public_url` to the address guests reach if that differs, and put TLS in front of port 8910 (or set `listen` back to `127.0.0.1:8910` for loopback only).
 
 ```sh
 haivemind room invite proj bob

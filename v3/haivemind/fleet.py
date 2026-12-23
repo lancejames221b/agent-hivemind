@@ -393,6 +393,8 @@ class RoomLink:
         if "error" in res:
             return {"error": res["error"].get("message", "rooms call failed")}
         r = res["result"]
+        if r.get("isError"):
+            return {"error": re.sub(r"^Error executing tool \w+: ", "", r["content"][0]["text"])}
         return r.get("structuredContent", {}).get("result") or json.loads(r["content"][0]["text"])
 
 

@@ -162,7 +162,12 @@ class Rooms(Audited):
     def create_room(self, name, owner):
         if not re.fullmatch(r"[a-z0-9][a-z0-9-]{1,40}", name):
             raise Denied("room name: lowercase letters, digits, dashes")
-        self.db.execute("insert into rooms values(?,?,?,null)", (name, owner, time.time()))
+        cur = self.db.execute("insert or ignore into rooms values(?,?,?,null)", (name, owner, time.time()))
+        if cur.rowcount == 0:
+            r = self._room(name)
+            if r["owner"] != owner or r["archived"]:
+                raise Denied(f"room {name} already exists, owner {r['owner']}")
+            return self.dir / "owner-tokens" / f"{name}.token"
         token = "hvm_r_" + secrets.token_urlsafe(32)
         self.db.execute("insert into members(id,room,name,role,token_hash,status,created,approved) values(?,?,?,?,?,?,?,?)",
                         (uuid.uuid4().hex[:12], name, owner, "owner", h(token), "active", time.time(), time.time()))
@@ -220,7 +225,7 @@ class Rooms(Audited):
         self.audit("approve", room, actor, member=member)
 
     def revoke(self, room, member, actor="person"):
-        n = self.db.execute("update members set status='revoked', token_hash=null where room=? and name=? and role!='owner'",
+        n = self.db.execute("update members set status='revoked' where room=? and name=? and role!='owner'",
                             (room, member)).rowcount
         self.db.execute("update invites set redeemed=? where room=? and member=? and redeemed is null", (time.time(), room, member))
         self.audit("revoke", room, actor, member=member, seats=n)
@@ -270,6 +275,16 @@ class Rooms(Audited):
         self.db.execute("update members set last_used=?, last_src=? where id=?", (time.time(), src, m["id"]))
         return dict(m)
 
+    def page_lookup(self, key):
+        """Member row for a room key, plus the room's archived flag. No status/expiry filtering:
+        the page handler decides which plain message each state gets."""
+        if not key or not key.startswith("hvm_r_"):
+            return None
+        r = self.db.execute(
+            "select m.*, r.archived as room_archived from members m join rooms r on r.name=m.room "
+            "where m.token_hash=?", (h(key),)).fetchone()
+        return dict(r) if r else None
+
     # ---------- share approval: granular guardrails ----------
     def policy(self, room):
         return tomllib.loads((self.dir / "policy" / f"{room}.toml").read_text())
@@ -279,12 +294,13 @@ class Rooms(Audited):
         if len(text.encode()) > self.policy(m["room"])["max_bytes"]:
             return "never", ["too_large"]
         hits = secret_hits(text)
+        if hits:
+            return ("never", [f"secret:{x}" for x in hits])
         if m["role"] != "owner":                      # guests: their own side's call, but no secrets and no oversize
-            return ("never", [f"secret:{x}" for x in hits]) if hits else ("auto", [])
+            return ("auto", [])
         p, now = self.policy(m["room"]), time.time()
         rules = [(p.get("categories", {}).get(category, p["default"]), f"category:{category}")]
         rules += [(p.get("content_types", {}).get(t, p["default"]), f"type:{t}") for t in sorted(content_types(text))]
-        rules += [("never", f"secret:{x}") for x in hits]
         rules += [("never", f"tag:{t}") for t in tags if t in p.get("never_tags", [])]
         if source != "fleet":
             rules.append(("ask", f"outside_source:{source}"))
@@ -346,6 +362,8 @@ class Rooms(Audited):
         return {"status": "stored", "memory_id": mid}
 
     def _own(self, m, memory_id):
+        if memory_id.startswith("e-"):
+            raise Denied(f"{memory_id} is an entry: entries are append-only; add a new one with add_entry(reply_to=…)")
         r = self.db.execute("select * from memories where id=? and room=? and deleted is null", (memory_id, m["room"])).fetchone()
         if not r:
             raise Denied("no such memory in this room")
@@ -481,7 +499,7 @@ class Rooms(Audited):
 
     def entries_for(self, m, limit=50):
         limit = max(1, min(int(limit), 50))
-        rows = self.db.execute("select * from entries where room=? and to_member=? order by created limit ?",
+        rows = self.db.execute("select * from entries where room=? and to_member=? order by created desc limit ?",
                                (m["room"], m["name"], limit)).fetchall()
         self.audit("read", m["room"], m["name"], tool="entries_for", results=len(rows))
         return self._seen(m, [self._entry(r) for r in rows])
@@ -516,7 +534,9 @@ class Rooms(Audited):
                "room": m["room"], "owner": room["owner"], "you": m["name"], "role": m["role"],
                "token_expires": m["expires"], "members": [x["name"] for x in self.members(m["room"]) if x["status"] == "active"],
                "handoffs": self._seen(m, hs),
-               "memories": self.db.execute("select count(*) from memories where room=? and deleted is null", (m["room"],)).fetchone()[0]}
+               "entries": self.entries_for(m, 50),
+               "memories": self.db.execute("select count(*) from memories where room=? and deleted is null", (m["room"],)).fetchone()[0],
+               "entries_total": self.db.execute("select count(*) from entries where room=?", (m["room"],)).fetchone()[0]}
         if m["role"] == "owner":
             out["waiting_for_person"] = [{"id": p["id"], "kind": p["kind"], "reasons": p["reasons"]} for p in self.pending_list(m["room"])]
         self.audit("read", m["room"], m["name"], tool="inbox", handoffs=len(hs))

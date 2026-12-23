@@ -18,6 +18,8 @@ Requires Python 3.11 or later.
 
 ```sh
 pipx install haivemind            # or: uv tool install haivemind
+pipx ensurepath   # or: uv tool update-shell
+# open a new terminal so `haivemind` is on PATH
 haivemind init                    # data dir (mode 700), config, first machine token (shown once)
 haivemind serve                   # fleet server on 127.0.0.1:8900
 ```
@@ -58,13 +60,13 @@ To reach the server from other machines, keep it on loopback and put TLS in fron
 
 ```sh
 haivemind room create proj --owner alice   # owner token goes to a 0600 file only the fleet reads
-haivemind serve --rooms                    # second process on 127.0.0.1:8910; it never opens the fleet store
+haivemind serve --rooms                    # second process on every interface (0.0.0.0:8910, plain HTTP); it never opens the fleet store
 haivemind room invite proj bob             # one-time link, valid 24h. Send it over a channel you trust
 haivemind room approve proj bob            # after bob reads you the six-digit code from the accept page
 haivemind room revoke proj bob             # the next call with bob's token gets 401
 ```
 
-Set `[rooms] public_url` to the address guests reach, add its host name to `[rooms] allowed_hosts` (other Host headers get 421), and put TLS in front of port 8910. Bob installs nothing. He gets a URL and a token for his MCP client, and his agent sees 9 tools scoped to that one room.
+The default `[rooms] public_url` is `http://<your-host>:8910` and its host is accepted automatically; set `public_url` to the address guests reach if that differs, and put TLS in front of port 8910 (or set `listen` back to `127.0.0.1:8910` for loopback only). Bob installs nothing. He gets a URL and a token for his MCP client, and his agent sees 9 tools scoped to that one room.
 
 Sharing takes two steps, a preview and a confirm, and the room's share policy decides what goes through, what waits for you and what is refused. A note on `update_handoff` is previewed the same way. Walkthrough: [Share with someone else's agent](https://github.com/lancejames221b/haivemind/blob/main/docs/share-with-someone.md).
 

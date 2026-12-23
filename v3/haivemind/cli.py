@@ -23,9 +23,9 @@ vectors = true               # hybrid search when installed with the [vectors] e
 # console_tailscale_users = ["you@example.com"]  # also allow these logins through Tailscale Serve (never Funnel)
 
 [rooms]                      # a second process: haivemind serve --rooms. It never opens the fleet store.
-listen = "127.0.0.1:8910"
+listen = "0.0.0.0:8910"
 data_dir = "{rooms_dir}"
-public_url = "http://127.0.0.1:8910"   # the URL guests reach, e.g. https://<your-host>:10443
+public_url = "http://{host}:8910"   # the URL guests reach, e.g. https://<your-host>:10443
 allowed_hosts = []           # e.g. ["<your-host>", "<your-host>:*"]
 '''
 
@@ -35,7 +35,7 @@ def home():
 
 
 def config():
-    c = tomllib.loads(CONFIG.format(rooms_dir=DATA_HOME / "haivemind-rooms"))
+    c = tomllib.loads(CONFIG.format(rooms_dir=DATA_HOME / "haivemind-rooms", host=socket.gethostname().lower()))
     p = home() / "config.toml"
     try:
         ok = p.exists()
@@ -50,8 +50,14 @@ def config():
     r["public_url"] = os.environ.get("HAIVEMIND_ROOMS_URL") or r["public_url"]
     os.environ.setdefault("HAIVEMIND_ROOMS_DIR", str(Path(r["data_dir"]).expanduser()))
     os.environ.setdefault("HAIVEMIND_ROOMS_URL", r["public_url"])
+    from urllib.parse import urlsplit
+    _parts = urlsplit(r["public_url"])
+    _hosts = ["127.0.0.1:*", "localhost:*", r["listen"], *r["allowed_hosts"]]
+    for _h in (_parts.netloc.lower(), _parts.hostname):
+        if _h and _h not in _hosts:
+            _hosts.append(_h)
     # the fleet's room link calls http://<rooms listen>/mcp, so that Host must pass too (e.g. listen = "0.0.0.0:8910")
-    os.environ.setdefault("HAIVEMIND_ROOMS_HOSTS", ",".join(["127.0.0.1:*", "localhost:*", r["listen"], *r["allowed_hosts"]]))
+    os.environ.setdefault("HAIVEMIND_ROOMS_HOSTS", ",".join(_hosts))
     return c
 
 
@@ -241,7 +247,7 @@ def main(argv=None, prog="haivemind"):
         S = Store(h, cfg.get("vault_dir"), False)
         if new:
             (h / "config.toml").touch(mode=0o600)
-            (h / "config.toml").write_text(CONFIG.format(rooms_dir=rooms_dir))
+            (h / "config.toml").write_text(CONFIG.format(rooms_dir=rooms_dir, host=socket.gethostname().lower()))
         print(f"data dir {h} (mode 700)\nconfig   {h / 'config.toml'}")
         if S.tokens():
             return print("already initialised. New machine: run haivemind join <this server's https address> on it")
@@ -387,8 +393,13 @@ def main(argv=None, prog="haivemind"):
         elif a.cmd == "room":
             R, url = Rooms(rooms_dir), cfg["rooms"]["public_url"].rstrip("/")
             if a.act == "create":
-                print(f"room {a.name} created, owner {a.owner}. Owner token file: {R.create_room(a.name, a.owner)}")
-                print(f"Share policy: {R.dir / 'policy' / (a.name + '.toml')}\nServe it: haivemind serve --rooms")
+                existing = R.db.execute("select * from rooms where name=?", (a.name,)).fetchone()
+                p = R.create_room(a.name, a.owner)
+                if existing:
+                    print(f"room {a.name} already exists, owner {existing['owner']}. Owner token file: {p}")
+                else:
+                    print(f"room {a.name} created, owner {a.owner}. Owner token file: {p}")
+                    print(f"Share policy: {R.dir / 'policy' / (a.name + '.toml')}\nServe it: haivemind serve --rooms")
             elif a.act == "list":
                 for x in R.db.execute("select * from rooms"):
                     print(x["name"], "owner", x["owner"], "archived" if x["archived"] else "")

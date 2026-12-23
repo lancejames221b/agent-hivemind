@@ -17,6 +17,8 @@ def call(c, token, tool, **args):
     if r.status_code != 200:
         return r.status_code
     res = server.rpc(r.text)["result"]
+    if res.get("isError"):
+        return {"error": res["content"][0]["text"]}
     if "structuredContent" in res and "result" in res["structuredContent"]:
         return res["structuredContent"]["result"]
     return json.loads(res["content"][0]["text"])
@@ -171,6 +173,24 @@ class Workshare(unittest.TestCase):
         for r in rows:
             self.assertEqual(r["prev"], prev)
             prev = r["hash"]
+
+    def test_09_inbox_shows_addressed_entries(self):
+        first = call(self.c, self.alice_trial, "add_entry", type="note", to="bob", content="inbox entry for bob one")
+        second = call(self.c, self.alice_trial, "add_entry", type="note", to="bob", content="inbox entry for bob two")
+        self.assertEqual(second["status"], "stored")
+        box = call(self.c, self.bob, "inbox")
+        ids = [e["id"] for e in box["entries"]]
+        self.assertIn(first["entry_id"], ids)
+        self.assertLess(ids.index(second["entry_id"]), ids.index(first["entry_id"]))
+
+    def test_10_update_delete_entry_id_plain(self):
+        res = call(self.c, self.alice_trial, "add_entry", type="note", content="entry id plain check")
+        eid = res["entry_id"]
+        upd = call(self.c, self.alice_trial, "update_memory", memory_id=eid, content="tampered")
+        dele = call(self.c, self.alice_trial, "delete_memory", memory_id=eid)
+        for r in (upd, dele):
+            self.assertIn("is an entry", r["error"])
+            self.assertIn("append-only", r["error"])
 
 
 if __name__ == "__main__":

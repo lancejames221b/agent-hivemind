@@ -2,7 +2,7 @@
 
 Runs as its own process with its own data dir. It has no code path to the fleet store.
 """
-import html, json, os, time
+import datetime, html, json, os, time
 from collections import deque
 
 import uvicorn
@@ -11,7 +11,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse
 
-from .rooms import Denied, Rooms
+from .rooms import Rooms
 
 DATA = os.environ.get("HAIVEMIND_ROOMS_DIR", "~/.local/share/haivemind-rooms")
 PUBLIC_URL = os.environ.get("HAIVEMIND_ROOMS_URL", "http://127.0.0.1:8910").rstrip("/")
@@ -45,35 +45,30 @@ def me(ctx: Context) -> dict:
     return ctx.request_context.request.scope["hvm_member"]
 
 
-def run(fn, *a, **kw):
-    try:
-        return fn(*a, **kw)
-    except Denied as e:
-        return {"error": str(e)}
-
-
 @mcp.tool()
 def inbox(ctx: Context) -> dict:
-    """Your room, your role, the members, and open handoffs addressed to you. Call this first."""
-    return run(rooms.inbox, me(ctx))
+    """Your room, your role, the members, open handoffs and entries addressed to you. Call this first.
+    Note: entries are read via entries_for, so an owner's inbox call taints their writes for 30 minutes
+    whenever an addressed entry came from someone else."""
+    return rooms.inbox(me(ctx))
 
 
 @mcp.tool()
 def search_memories(ctx: Context, query: str, limit: int = 5, offset: int = 0) -> dict:
     """Search this room's memories (full text, best match first)."""
-    return run(rooms.search, me(ctx), query, limit, offset)
+    return rooms.search(me(ctx), query, limit, offset)
 
 
 @mcp.tool()
 def get_recent_memories(ctx: Context, hours: float = 87600, limit: int = 5, offset: int = 0) -> dict:
     """Newest memories in this room."""
-    return run(rooms.recent, me(ctx), hours, limit, offset)
+    return rooms.recent(me(ctx), hours, limit, offset)
 
 
 @mcp.tool()
 def retrieve_memory(ctx: Context, memory_id: str) -> dict:
     """One memory by id."""
-    return run(rooms.retrieve, me(ctx), memory_id)
+    return rooms.retrieve(me(ctx), memory_id)
 
 
 @mcp.tool()
@@ -82,20 +77,20 @@ def store_memory(ctx: Context, content: str, category: str = "global", tags: lis
     """Store a memory in this room. source: 'fleet' if it is your own work, otherwise where it came from
     (e.g. 'email', 'web', 'customer'). The room owner's writes pass the room's share policy and may be held
     for a person to approve."""
-    return run(rooms.store, me(ctx), content, category, tags, source)
+    return rooms.store(me(ctx), content, category, tags, source)
 
 
 @mcp.tool()
 def update_memory(ctx: Context, memory_id: str, content: str | None = None, tags: list[str] | None = None,
                   source: str = "fleet") -> dict:
     """Change a memory you wrote."""
-    return run(rooms.update, me(ctx), memory_id, content, tags, source)
+    return rooms.update(me(ctx), memory_id, content, tags, source)
 
 
 @mcp.tool()
 def delete_memory(ctx: Context, memory_id: str, reason: str | None = None) -> dict:
     """Delete a memory you wrote (soft delete)."""
-    return run(rooms.delete, me(ctx), memory_id, reason)
+    return rooms.delete(me(ctx), memory_id, reason)
 
 
 @mcp.tool()
@@ -105,36 +100,40 @@ def handoff(ctx: Context, to: str, title: str, current_state: str, next_work: li
             memory_ids: list[str] | None = None, source: str = "fleet") -> dict:
     """Hand work to another member of this room. Fields follow the common handoff.md headings.
     files_to_review holds pointers only (repo, branch, commit, links), never file contents."""
-    return run(rooms.handoff, me(ctx), to, title, current_state, next_work, important_context, known_issues,
-               files_to_review, notes, memory_ids, source)
+    return rooms.handoff(me(ctx), to, title, current_state, next_work, important_context, known_issues,
+              files_to_review, notes, memory_ids, source)
 
 
 @mcp.tool()
 def update_handoff(ctx: Context, handoff_id: str, status: str, note: str | None = None) -> dict:
     """Set a handoff to claimed, done or returned. Only its sender or receiver can."""
-    return run(rooms.update_handoff, me(ctx), handoff_id, status, note)
+    return rooms.update_handoff(me(ctx), handoff_id, status, note)
+
 
 @mcp.tool()
 def add_entry(ctx: Context, type: str, content: str, to: str | None = None, open: bool = True,
               proven: str = "lead", reply_to: str | None = None, detail_location: str | None = None,
               source: str = "fleet") -> dict:
     """Append a typed, immutable entry (note, decision or handoff) to this room."""
-    return run(rooms.add_entry, me(ctx), type, content, to, open, proven, reply_to, detail_location, source)
+    return rooms.add_entry(me(ctx), type, content, to, open, proven, reply_to, detail_location, source)
+
 
 @mcp.tool()
 def get_entry(ctx: Context, entry_id: str) -> dict:
     """One entry by id, from this room only."""
-    return run(rooms.get_entry, me(ctx), entry_id)
+    return rooms.get_entry(me(ctx), entry_id)
+
 
 @mcp.tool()
 def list_entries(ctx: Context, limit: int = 50, offset: int = 0) -> list[dict]:
     """Newest entries in this room."""
-    return run(rooms.list_entries, me(ctx), limit, offset)
+    return rooms.list_entries(me(ctx), limit, offset)
+
 
 @mcp.tool()
 def entries_for(ctx: Context, limit: int = 50) -> list[dict]:
     """Entries addressed to you in this room."""
-    return run(rooms.entries_for, me(ctx), limit)
+    return rooms.entries_for(me(ctx), limit)
 
 
 # ---------- auth: one bearer token per request, resolved once, before any tool ----------
@@ -214,7 +213,7 @@ code,pre{{font:13px ui-monospace,monospace;background:#0b0d11;border:1px solid #
 pre{{padding:12px;overflow:auto;white-space:pre-wrap;word-break:break-all}} code{{padding:1px 5px}}
 .big{{font:600 32px ui-monospace,monospace;letter-spacing:4px;color:#f2c14e}}
 button{{font:600 15px system-ui;background:#f2c14e;color:#111;border:0;border-radius:8px;padding:10px 18px;cursor:pointer}}
-li{{margin:4px 0}}</style></head><body><main>{body}</main></body></html>"""
+li{{margin:4px 0}} .c{{white-space:pre-wrap}}</style></head><body><main>{body}</main></body></html>"""
 
 
 async def join(request: Request):
@@ -251,8 +250,89 @@ async def join(request: Request):
 <div class=card><b>2. Add the room to your AI's MCP config</b><p class=m>Shown once. Store it like a password.</p>
 <pre>{html.escape(cfg)}</pre>
 <p class=m>Claude Code: <code>claude mcp add --transport http haivemind-{html.escape(room)} {html.escape(PUBLIC_URL)}/mcp --header "Authorization: Bearer {html.escape(token)}"</code></p></div>
-<div class=card><b>3. Then tell your AI</b><p>"Check the {html.escape(room)} room inbox."</p></div>"""
+<div class=card><b>3. Then tell your AI</b><p>"Check the {html.escape(room)} room inbox."</p></div>
+<div class=card><b>4. Open the room</b><p class=m>Once the owner approves you, this link opens the room.</p>
+<p><a href="/room/{html.escape(room)}/{html.escape(token)}">Open the room</a></p></div>"""
     return HTMLResponse(PAGE.format(body=body), headers=HDRS)
+
+def _fmt_time(created):
+    return datetime.datetime.fromtimestamp(created, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+
+
+def _entry_html(e):
+    label = {"note": "Note", "decision": "Decision", "handoff": "Handoff"}.get(e["type"], html.escape(str(e["type"])))
+    badge = "Confirmed" if e.get("proven") == "proven" else "Reported"
+    return (f"<div class=card><b>{label}</b> <span class=m>{badge}</span>"
+            f"<p class=m>{html.escape(str(e['author']))} · {_fmt_time(e['created'])}</p>"
+            f"<p class=c>{html.escape(str(e['content']))}</p></div>")
+
+
+async def room_page(request: Request):
+    key = request.path_params["key"]
+    room_name = request.path_params["room"]
+    def page(body, status=200):
+        rendered = PAGE.format(body=body).replace("<title>HaiveMind invite</title>",
+                                                  f"<title>Room {html.escape(room_name)}</title>", 1)
+        return HTMLResponse(rendered, status, headers=HDRS)
+    m = rooms.page_lookup(key)
+    if m is None or m["room"] != room_name:
+        if failed(request.scope):
+            return page("<h1>Too many attempts</h1><p class=m>Wait a minute, then try again.</p>", 429)
+        rooms.audit("page_fail", room_name, None, src=source(request.scope))
+        return page("<h1>This room key does not belong to this room.</h1>"
+                    "<p class=m>Check the link and try again.</p>", 403)
+    if m["room_archived"] is not None:
+        return page("<h1>This room has been closed.</h1>", 403)
+    if m["status"] == "revoked" or m["token_hash"] is None:
+        return page("<h1>Your room key has been revoked. Ask the room owner to invite you again.</h1>", 403)
+    if m["expires"] and m["expires"] < time.time():
+        return page("<h1>Your room key has expired. Ask the room owner to renew it.</h1>", 403)
+    if m["status"] == "pending":
+        return page("<h1>Waiting for approval</h1>"
+                    "<p class=m>The room owner has your request. This link opens the room once they approve you.</p>")
+    if m["role"] == "owner":
+        return page("<h1>This page is for members. The owner uses the console.</h1>", 403)
+    if over(calls, m["id"], REQ_LIMIT):
+        return page("<h1>Slow down</h1><p class=m>Wait a minute, then try again.</p>", 429)
+    role_label = {"member": "Member", "reader": "Reader"}.get(m["role"], html.escape(str(m["role"])))
+    # Updates: merge entries and memories, newest first, tie-break id descending.
+    items = []
+    for e in rooms.list_entries(m, 50):
+        items.append({"kind": "entry", "id": e["id"], "created": e["created"], "entry": e})
+    for mem in rooms.recent(m, hours=87600, limit=50)["memories"]:
+        items.append({"kind": "memory", "id": mem["id"], "created": mem["created"], "memory": mem})
+    items.sort(key=lambda x: (x["created"], x["id"]), reverse=True)
+    updates = []
+    for it in items:
+        if it["kind"] == "entry":
+            updates.append(_entry_html(it["entry"]))
+        else:
+            mem = it["memory"]
+            updates.append(f"<div class=card><b>Memory</b> <span class=m>{html.escape(str(mem['category']))}</span>"
+                           f"<p class=m>{html.escape(str(mem['author']))} · {_fmt_time(mem['created'])}</p>"
+                           f"<p class=c>{html.escape(str(mem['content']))}</p></div>")
+    inbox_data = rooms.inbox(m)
+    addressed = [_entry_html(e) for e in inbox_data["entries"]]
+    waiting = [hh for hh in inbox_data["handoffs"] if hh.get("to") == m["name"] and hh.get("status") in ("open", "claimed", "returned")]
+    if waiting:
+        waiting_html = "".join(f"<div class=card><b>{html.escape(str(hh['title']))}</b> <span class=m>{html.escape(str(hh['status']))}</span></div>" for hh in waiting)
+    else:
+        waiting_html = "<p class=m>Nothing is waiting on you.</p>"
+    who = []
+    for mem_row in rooms.members(m["room"]):
+        if mem_row["status"] != "active":
+            continue
+        if mem_row["expires"] is not None and mem_row["expires"] <= time.time():
+            continue
+        label = {"owner": "Owner", "member": "Member", "reader": "Reader"}.get(mem_row["role"], html.escape(str(mem_row["role"])))
+        who.append(f"<li>{html.escape(str(mem_row['name']))} ({label})</li>")
+    body = (f"<h1>Room <code>{html.escape(room_name)}</code></h1>"
+            f"<p class=m>You are <code>{html.escape(str(m['name']))}</code> ({role_label}).</p>"
+            "<h2>Updates</h2>" + ("".join(updates) if updates else "<p class=m>No updates yet.</p>")
+            + "<h2>Addressed to you</h2>" + ("".join(addressed) if addressed else "<p class=m>Nothing is addressed to you.</p>")
+            + "<h2>Waiting on you</h2>" + waiting_html
+            + "<h2>Who is in the room</h2>" + (f"<ul>{''.join(who)}</ul>" if who else "<p class=m>No one is in the room.</p>"))
+    return page(body)
 
 
 async def health(_):
@@ -264,6 +344,7 @@ def app(data=None):
     rooms = Rooms(data or DATA)
     a = mcp.streamable_http_app()
     a.add_route("/join/{code}", join, methods=["GET", "POST"])
+    a.add_route("/room/{room}/{key}", room_page, methods=["GET"])
     a.add_route("/health", health, methods=["GET"])
     return Auth(a, rooms.resolve, rooms.audit)
 

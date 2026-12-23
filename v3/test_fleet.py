@@ -86,7 +86,7 @@ class Fleet(unittest.TestCase):
         self.assertTrue(call(self.url, self.tok, "search_memories", query="quokkacanary", room="proj")["memories"])
 
     def test_05_share_honours_room_policy(self):
-        self.R.db.execute("update members set last_foreign_read=null where room='proj' and role='owner'")
+        self.R.db.execute("delete from foreign_reads where owner='alice'")
         mid = self.store("Decision: ship the retry wrapper", category="decision")
         pre = call(self.url, self.tok, "share", room="proj", memory_ids=[mid])
         self.assertEqual(pre["status"], "preview")
@@ -103,7 +103,7 @@ class Fleet(unittest.TestCase):
         self.assertEqual(call(self.rooms_url, self.bob, "search_memories", query="aws key")["memories"], [])
 
     def test_06_handoff_and_inbox(self):
-        self.R.db.execute("update members set last_foreign_read=null where room='proj' and role='owner'")
+        self.R.db.execute("delete from foreign_reads where owner='alice'")
         ref = self.store("Retry design: cap at 5 tries", category="decision")
         args = dict(room="proj", to="bob", title="Finish retries", current_state="Wrapper in", next_work=["load test"], memory_ids=[ref])
         pre = call(self.url, self.tok, "handoff", **args)
